@@ -1,0 +1,1 @@
+export { PaymentLoading } from './PaymentLoading';

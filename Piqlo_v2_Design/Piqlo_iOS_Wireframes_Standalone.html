@@ -1,0 +1,3519 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Piqlo · iOS Hi-Fi Wireframes</title>
+<style>
+  html, body { margin:0; padding:0; background:#f0eee9; font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif; }
+  *::-webkit-scrollbar { display:none; }
+  * { scrollbar-width:none; }
+</style>
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="env,react">
+/* ===== design-canvas.jsx ===== */
+
+// DesignCanvas.jsx — Figma-ish design canvas wrapper
+// Warm gray grid bg + Sections + Artboards + PostIt notes.
+// Artboards are reorderable (grip-drag), labels/titles are inline-editable,
+// and any artboard can be opened in a fullscreen focus overlay (←/→/Esc).
+// State persists to a .design-canvas.state.json sidecar via the host
+// bridge. No assets, no deps.
+//
+// Usage:
+//   <DesignCanvas>
+//     <DCSection id="onboarding" title="Onboarding" subtitle="First-run variants">
+//       <DCArtboard id="a" label="A · Dusk" width={260} height={480}>…</DCArtboard>
+//       <DCArtboard id="b" label="B · Minimal" width={260} height={480}>…</DCArtboard>
+//     </DCSection>
+//   </DesignCanvas>
+
+const DC = {
+  bg: '#f0eee9',
+  grid: 'rgba(0,0,0,0.06)',
+  label: 'rgba(60,50,40,0.7)',
+  title: 'rgba(40,30,20,0.85)',
+  subtitle: 'rgba(60,50,40,0.6)',
+  postitBg: '#fef4a8',
+  postitText: '#5a4a2a',
+  font: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+};
+
+// One-time CSS injection (classes are dc-prefixed so they don't collide with
+// the hosted design's own styles).
+if (typeof document !== 'undefined' && !document.getElementById('dc-styles')) {
+  const s = document.createElement('style');
+  s.id = 'dc-styles';
+  s.textContent = [
+    '.dc-editable{cursor:text;outline:none;white-space:nowrap;border-radius:3px;padding:0 2px;margin:0 -2px}',
+    '.dc-editable:focus{background:#fff;box-shadow:0 0 0 1.5px #c96442}',
+    '[data-dc-slot]{transition:transform .18s cubic-bezier(.2,.7,.3,1)}',
+    '[data-dc-slot].dc-dragging{transition:none;z-index:10;pointer-events:none}',
+    '[data-dc-slot].dc-dragging .dc-card{box-shadow:0 12px 40px rgba(0,0,0,.25),0 0 0 2px #c96442;transform:scale(1.02)}',
+    '.dc-card{transition:box-shadow .15s,transform .15s}',
+    '.dc-card *{scrollbar-width:none}',
+    '.dc-card *::-webkit-scrollbar{display:none}',
+    '.dc-labelrow{display:flex;align-items:center;gap:4px;height:24px}',
+    '.dc-grip{cursor:grab;display:flex;align-items:center;padding:5px 4px;border-radius:4px;transition:background .12s}',
+    '.dc-grip:hover{background:rgba(0,0,0,.08)}',
+    '.dc-grip:active{cursor:grabbing}',
+    '.dc-labeltext{cursor:pointer;border-radius:4px;padding:3px 6px;display:flex;align-items:center;transition:background .12s}',
+    '.dc-labeltext:hover{background:rgba(0,0,0,.05)}',
+    '.dc-expand{position:absolute;bottom:100%;right:0;margin-bottom:5px;z-index:2;opacity:0;transition:opacity .12s,background .12s;',
+    '  width:22px;height:22px;border-radius:5px;border:none;cursor:pointer;padding:0;',
+    '  background:transparent;color:rgba(60,50,40,.7);display:flex;align-items:center;justify-content:center}',
+    '.dc-expand:hover{background:rgba(0,0,0,.06);color:#2a251f}',
+    '[data-dc-slot]:hover .dc-expand{opacity:1}',
+  ].join('\n');
+  document.head.appendChild(s);
+}
+
+const DCCtx = React.createContext(null);
+
+// ─────────────────────────────────────────────────────────────
+// DesignCanvas — stateful wrapper around the pan/zoom viewport.
+// Owns runtime state (per-section order, renamed titles/labels, focused
+// artboard). Order/titles/labels persist to a .design-canvas.state.json
+// sidecar next to the HTML. Reads go via plain fetch() so the saved
+// arrangement is visible anywhere the HTML + sidecar are served together
+// (omelette preview, direct link, downloaded zip). Writes go through the
+// host's window.omelette bridge — editing requires the omelette runtime.
+// Focus is ephemeral.
+// ─────────────────────────────────────────────────────────────
+const DC_STATE_FILE = '.design-canvas.state.json';
+
+function DesignCanvas({ children, minScale, maxScale, style }) {
+  const [state, setState] = React.useState({ sections: {}, focus: null });
+  // Hold rendering until the sidecar read settles so the saved order/titles
+  // appear on first paint (no source-order flash). didRead gates writes until
+  // the read settles so the empty initial state can't clobber a slow read;
+  // skipNextWrite suppresses the one echo-write that would otherwise follow
+  // hydration.
+  const [ready, setReady] = React.useState(false);
+  const didRead = React.useRef(false);
+  const skipNextWrite = React.useRef(false);
+
+  React.useEffect(() => {
+    let off = false;
+    fetch('./' + DC_STATE_FILE)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((saved) => {
+        if (off || !saved || !saved.sections) return;
+        skipNextWrite.current = true;
+        setState((s) => ({ ...s, sections: saved.sections }));
+      })
+      .catch(() => {})
+      .finally(() => { didRead.current = true; if (!off) setReady(true); });
+    const t = setTimeout(() => { if (!off) setReady(true); }, 150);
+    return () => { off = true; clearTimeout(t); };
+  }, []);
+
+  React.useEffect(() => {
+    if (!didRead.current) return;
+    if (skipNextWrite.current) { skipNextWrite.current = false; return; }
+    const t = setTimeout(() => {
+      window.omelette?.writeFile(DC_STATE_FILE, JSON.stringify({ sections: state.sections })).catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [state.sections]);
+
+  // Build registries synchronously from children so FocusOverlay can read
+  // them in the same render. Only direct DCSection > DCArtboard children are
+  // walked — wrapping them in other elements opts out of focus/reorder.
+  const registry = {};     // slotId -> { sectionId, artboard }
+  const sectionMeta = {};  // sectionId -> { title, subtitle, slotIds[] }
+  const sectionOrder = [];
+  React.Children.forEach(children, (sec) => {
+    if (!sec || sec.type !== DCSection) return;
+    const sid = sec.props.id ?? sec.props.title;
+    if (!sid) return;
+    sectionOrder.push(sid);
+    const persisted = state.sections[sid] || {};
+    const srcIds = [];
+    React.Children.forEach(sec.props.children, (ab) => {
+      if (!ab || ab.type !== DCArtboard) return;
+      const aid = ab.props.id ?? ab.props.label;
+      if (!aid) return;
+      registry[`${sid}/${aid}`] = { sectionId: sid, artboard: ab };
+      srcIds.push(aid);
+    });
+    const kept = (persisted.order || []).filter((k) => srcIds.includes(k));
+    sectionMeta[sid] = {
+      title: persisted.title ?? sec.props.title,
+      subtitle: sec.props.subtitle,
+      slotIds: [...kept, ...srcIds.filter((k) => !kept.includes(k))],
+    };
+  });
+
+  const api = React.useMemo(() => ({
+    state,
+    section: (id) => state.sections[id] || {},
+    patchSection: (id, p) => setState((s) => ({
+      ...s,
+      sections: { ...s.sections, [id]: { ...s.sections[id], ...(typeof p === 'function' ? p(s.sections[id] || {}) : p) } },
+    })),
+    setFocus: (slotId) => setState((s) => ({ ...s, focus: slotId })),
+  }), [state]);
+
+  // Esc exits focus; any outside pointerdown commits an in-progress rename.
+  React.useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') api.setFocus(null); };
+    const onPd = (e) => {
+      const ae = document.activeElement;
+      if (ae && ae.isContentEditable && !ae.contains(e.target)) ae.blur();
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPd, true);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPd, true);
+    };
+  }, [api]);
+
+  return (
+    <DCCtx.Provider value={api}>
+      <DCViewport minScale={minScale} maxScale={maxScale} style={style}>{ready && children}</DCViewport>
+      {state.focus && registry[state.focus] && (
+        <DCFocusOverlay entry={registry[state.focus]} sectionMeta={sectionMeta} sectionOrder={sectionOrder} />
+      )}
+    </DCCtx.Provider>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// DCViewport — transform-based pan/zoom (internal)
+//
+// Input mapping (Figma-style):
+//   • trackpad pinch  → zoom   (ctrlKey wheel; Safari gesture* events)
+//   • trackpad scroll → pan    (two-finger)
+//   • mouse wheel     → zoom   (notched; distinguished from trackpad scroll)
+//   • middle-drag / primary-drag-on-bg → pan
+//
+// Transform state lives in a ref and is written straight to the DOM
+// (translate3d + will-change) so wheel ticks don't go through React —
+// keeps pans at 60fps on dense canvases.
+// ─────────────────────────────────────────────────────────────
+function DCViewport({ children, minScale = 0.1, maxScale = 8, style = {} }) {
+  const vpRef = React.useRef(null);
+  const worldRef = React.useRef(null);
+  const tf = React.useRef({ x: 0, y: 0, scale: 1 });
+
+  const apply = React.useCallback(() => {
+    const { x, y, scale } = tf.current;
+    const el = worldRef.current;
+    if (el) el.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scale})`;
+  }, []);
+
+  React.useEffect(() => {
+    const vp = vpRef.current;
+    if (!vp) return;
+
+    const zoomAt = (cx, cy, factor) => {
+      const r = vp.getBoundingClientRect();
+      const px = cx - r.left, py = cy - r.top;
+      const t = tf.current;
+      const next = Math.min(maxScale, Math.max(minScale, t.scale * factor));
+      const k = next / t.scale;
+      // keep the world point under the cursor fixed
+      t.x = px - (px - t.x) * k;
+      t.y = py - (py - t.y) * k;
+      t.scale = next;
+      apply();
+    };
+
+    // Mouse-wheel vs trackpad-scroll heuristic. A physical wheel sends
+    // line-mode deltas (Firefox) or large integer pixel deltas with no X
+    // component (Chrome/Safari, typically multiples of 100/120). Trackpad
+    // two-finger scroll sends small/fractional pixel deltas, often with
+    // non-zero deltaX. ctrlKey is set by the browser for trackpad pinch.
+    const isMouseWheel = (e) =>
+      e.deltaMode !== 0 ||
+      (e.deltaX === 0 && Number.isInteger(e.deltaY) && Math.abs(e.deltaY) >= 40);
+
+    const onWheel = (e) => {
+      e.preventDefault();
+      if (isGesturing) return; // Safari: gesture* owns the pinch — discard concurrent wheels
+      if (e.ctrlKey) {
+        // trackpad pinch (or explicit ctrl+wheel)
+        zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
+      } else if (isMouseWheel(e)) {
+        // notched mouse wheel — fixed-ratio step per click
+        zoomAt(e.clientX, e.clientY, Math.exp(-Math.sign(e.deltaY) * 0.18));
+      } else {
+        // trackpad two-finger scroll — pan
+        tf.current.x -= e.deltaX;
+        tf.current.y -= e.deltaY;
+        apply();
+      }
+    };
+
+    // Safari sends native gesture* events for trackpad pinch with a smooth
+    // e.scale; preferring these over the ctrl+wheel fallback gives a much
+    // better feel there. No-ops on other browsers. Safari also fires
+    // ctrlKey wheel events during the same pinch — isGesturing makes
+    // onWheel drop those entirely so they neither zoom nor pan.
+    let gsBase = 1;
+    let isGesturing = false;
+    const onGestureStart = (e) => { e.preventDefault(); isGesturing = true; gsBase = tf.current.scale; };
+    const onGestureChange = (e) => {
+      e.preventDefault();
+      zoomAt(e.clientX, e.clientY, (gsBase * e.scale) / tf.current.scale);
+    };
+    const onGestureEnd = (e) => { e.preventDefault(); isGesturing = false; };
+
+    // Drag-pan: middle button anywhere, or primary button on canvas
+    // background (anything that isn't an artboard or an inline editor).
+    let drag = null;
+    const onPointerDown = (e) => {
+      const onBg = !e.target.closest('[data-dc-slot], .dc-editable');
+      if (!(e.button === 1 || (e.button === 0 && onBg))) return;
+      e.preventDefault();
+      vp.setPointerCapture(e.pointerId);
+      drag = { id: e.pointerId, lx: e.clientX, ly: e.clientY };
+      vp.style.cursor = 'grabbing';
+    };
+    const onPointerMove = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      tf.current.x += e.clientX - drag.lx;
+      tf.current.y += e.clientY - drag.ly;
+      drag.lx = e.clientX; drag.ly = e.clientY;
+      apply();
+    };
+    const onPointerUp = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      vp.releasePointerCapture(e.pointerId);
+      drag = null;
+      vp.style.cursor = '';
+    };
+
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    vp.addEventListener('gesturestart', onGestureStart, { passive: false });
+    vp.addEventListener('gesturechange', onGestureChange, { passive: false });
+    vp.addEventListener('gestureend', onGestureEnd, { passive: false });
+    vp.addEventListener('pointerdown', onPointerDown);
+    vp.addEventListener('pointermove', onPointerMove);
+    vp.addEventListener('pointerup', onPointerUp);
+    vp.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      vp.removeEventListener('wheel', onWheel);
+      vp.removeEventListener('gesturestart', onGestureStart);
+      vp.removeEventListener('gesturechange', onGestureChange);
+      vp.removeEventListener('gestureend', onGestureEnd);
+      vp.removeEventListener('pointerdown', onPointerDown);
+      vp.removeEventListener('pointermove', onPointerMove);
+      vp.removeEventListener('pointerup', onPointerUp);
+      vp.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [apply, minScale, maxScale]);
+
+  const gridSvg = `url("data:image/svg+xml,%3Csvg width='120' height='120' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M120 0H0v120' fill='none' stroke='${encodeURIComponent(DC.grid)}' stroke-width='1'/%3E%3C/svg%3E")`;
+  return (
+    <div
+      ref={vpRef}
+      className="design-canvas"
+      style={{
+        height: '100vh', width: '100vw',
+        background: DC.bg,
+        overflow: 'hidden',
+        overscrollBehavior: 'none',
+        touchAction: 'none',
+        position: 'relative',
+        fontFamily: DC.font,
+        boxSizing: 'border-box',
+        ...style,
+      }}
+    >
+      <div
+        ref={worldRef}
+        style={{
+          position: 'absolute', top: 0, left: 0,
+          transformOrigin: '0 0',
+          willChange: 'transform',
+          width: 'max-content', minWidth: '100%',
+          minHeight: '100%',
+          padding: '60px 0 80px',
+        }}
+      >
+        <div style={{ position: 'absolute', inset: -6000, backgroundImage: gridSvg, backgroundSize: '120px 120px', pointerEvents: 'none', zIndex: -1 }} />
+        {children}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// DCSection — editable title + h-row of artboards in persisted order
+// ─────────────────────────────────────────────────────────────
+function DCSection({ id, title, subtitle, children, gap = 48 }) {
+  const ctx = React.useContext(DCCtx);
+  const sid = id ?? title;
+  const all = React.Children.toArray(children);
+  const artboards = all.filter((c) => c && c.type === DCArtboard);
+  const rest = all.filter((c) => !(c && c.type === DCArtboard));
+  const srcOrder = artboards.map((a) => a.props.id ?? a.props.label);
+  const sec = (ctx && sid && ctx.section(sid)) || {};
+
+  const order = React.useMemo(() => {
+    const kept = (sec.order || []).filter((k) => srcOrder.includes(k));
+    return [...kept, ...srcOrder.filter((k) => !kept.includes(k))];
+  }, [sec.order, srcOrder.join('|')]);
+
+  const byId = Object.fromEntries(artboards.map((a) => [a.props.id ?? a.props.label, a]));
+
+  return (
+    <div data-dc-section={sid} style={{ marginBottom: 80, position: 'relative' }}>
+      <div style={{ padding: '0 60px 56px' }}>
+        <DCEditable tag="div" value={sec.title ?? title}
+          onChange={(v) => ctx && sid && ctx.patchSection(sid, { title: v })}
+          style={{ fontSize: 28, fontWeight: 600, color: DC.title, letterSpacing: -0.4, marginBottom: 6, display: 'inline-block' }} />
+        {subtitle && <div style={{ fontSize: 16, color: DC.subtitle }}>{subtitle}</div>}
+      </div>
+      <div style={{ display: 'flex', gap, padding: '0 60px', alignItems: 'flex-start', width: 'max-content' }}>
+        {order.map((k) => (
+          <DCArtboardFrame key={k} sectionId={sid} artboard={byId[k]} order={order}
+            label={(sec.labels || {})[k] ?? byId[k].props.label}
+            onRename={(v) => ctx && ctx.patchSection(sid, (x) => ({ labels: { ...x.labels, [k]: v } }))}
+            onReorder={(next) => ctx && ctx.patchSection(sid, { order: next })}
+            onFocus={() => ctx && ctx.setFocus(`${sid}/${k}`)} />
+        ))}
+      </div>
+      {rest}
+    </div>
+  );
+}
+
+// DCArtboard — marker; rendered by DCArtboardFrame via DCSection.
+function DCArtboard() { return null; }
+
+function DCArtboardFrame({ sectionId, artboard, label, order, onRename, onReorder, onFocus }) {
+  const { id: rawId, label: rawLabel, width = 260, height = 480, children, style = {} } = artboard.props;
+  const id = rawId ?? rawLabel;
+  const ref = React.useRef(null);
+
+  // Live drag-reorder: dragged card sticks to cursor; siblings slide into
+  // their would-be slots in real time via transforms. DOM order only
+  // changes on drop.
+  const onGripDown = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const me = ref.current;
+    // translateX is applied in local (pre-scale) space but pointer deltas and
+    // getBoundingClientRect().left are screen-space — divide by the viewport's
+    // current scale so the dragged card tracks the cursor at any zoom level.
+    const scale = me.getBoundingClientRect().width / me.offsetWidth || 1;
+    const peers = Array.from(document.querySelectorAll(`[data-dc-section="${sectionId}"] [data-dc-slot]`));
+    const homes = peers.map((el) => ({ el, id: el.dataset.dcSlot, x: el.getBoundingClientRect().left }));
+    const slotXs = homes.map((h) => h.x);
+    const startIdx = order.indexOf(id);
+    const startX = e.clientX;
+    let liveOrder = order.slice();
+    me.classList.add('dc-dragging');
+
+    const layout = () => {
+      for (const h of homes) {
+        if (h.id === id) continue;
+        const slot = liveOrder.indexOf(h.id);
+        h.el.style.transform = `translateX(${(slotXs[slot] - h.x) / scale}px)`;
+      }
+    };
+
+    const move = (ev) => {
+      const dx = ev.clientX - startX;
+      me.style.transform = `translateX(${dx / scale}px)`;
+      const cur = homes[startIdx].x + dx;
+      let nearest = 0, best = Infinity;
+      for (let i = 0; i < slotXs.length; i++) {
+        const d = Math.abs(slotXs[i] - cur);
+        if (d < best) { best = d; nearest = i; }
+      }
+      if (liveOrder.indexOf(id) !== nearest) {
+        liveOrder = order.filter((k) => k !== id);
+        liveOrder.splice(nearest, 0, id);
+        layout();
+      }
+    };
+
+    const up = () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      const finalSlot = liveOrder.indexOf(id);
+      me.classList.remove('dc-dragging');
+      me.style.transform = `translateX(${(slotXs[finalSlot] - homes[startIdx].x) / scale}px)`;
+      // After the settle transition, kill transitions + clear transforms +
+      // commit the reorder in the same frame so there's no visual snap-back.
+      setTimeout(() => {
+        for (const h of homes) { h.el.style.transition = 'none'; h.el.style.transform = ''; }
+        if (liveOrder.join('|') !== order.join('|')) onReorder(liveOrder);
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          for (const h of homes) h.el.style.transition = '';
+        }));
+      }, 180);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  };
+
+  return (
+    <div ref={ref} data-dc-slot={id} style={{ position: 'relative', flexShrink: 0 }}>
+      <div className="dc-labelrow" style={{ position: 'absolute', bottom: '100%', left: -4, marginBottom: 4, color: DC.label }}>
+        <div className="dc-grip" onPointerDown={onGripDown} title="Drag to reorder">
+          <svg width="9" height="13" viewBox="0 0 9 13" fill="currentColor"><circle cx="2" cy="2" r="1.1"/><circle cx="7" cy="2" r="1.1"/><circle cx="2" cy="6.5" r="1.1"/><circle cx="7" cy="6.5" r="1.1"/><circle cx="2" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/></svg>
+        </div>
+        <div className="dc-labeltext" onClick={onFocus} title="Click to focus">
+          <DCEditable value={label} onChange={onRename} onClick={(e) => e.stopPropagation()}
+            style={{ fontSize: 15, fontWeight: 500, color: DC.label, lineHeight: 1 }} />
+        </div>
+      </div>
+      <button className="dc-expand" onClick={onFocus} onPointerDown={(e) => e.stopPropagation()} title="Focus">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><path d="M7 1h4v4M5 11H1V7M11 1L7.5 4.5M1 11l3.5-3.5"/></svg>
+      </button>
+      <div className="dc-card"
+        style={{ borderRadius: 2, boxShadow: '0 1px 3px rgba(0,0,0,.08),0 4px 16px rgba(0,0,0,.06)', overflow: 'hidden', width, height, background: '#fff', ...style }}>
+        {children || <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bbb', fontSize: 13, fontFamily: DC.font }}>{id}</div>}
+      </div>
+    </div>
+  );
+}
+
+// Inline rename — commits on blur or Enter.
+function DCEditable({ value, onChange, style, tag = 'span', onClick }) {
+  const T = tag;
+  return (
+    <T className="dc-editable" contentEditable suppressContentEditableWarning
+      onClick={onClick}
+      onPointerDown={(e) => e.stopPropagation()}
+      onBlur={(e) => onChange && onChange(e.currentTarget.textContent)}
+      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur(); } }}
+      style={style}>{value}</T>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// Focus mode — overlay one artboard; ←/→ within section, ↑/↓ across
+// sections, Esc or backdrop click to exit.
+// ─────────────────────────────────────────────────────────────
+function DCFocusOverlay({ entry, sectionMeta, sectionOrder }) {
+  const ctx = React.useContext(DCCtx);
+  const { sectionId, artboard } = entry;
+  const sec = ctx.section(sectionId);
+  const meta = sectionMeta[sectionId];
+  const peers = meta.slotIds;
+  const aid = artboard.props.id ?? artboard.props.label;
+  const idx = peers.indexOf(aid);
+  const secIdx = sectionOrder.indexOf(sectionId);
+
+  const go = (d) => { const n = peers[(idx + d + peers.length) % peers.length]; if (n) ctx.setFocus(`${sectionId}/${n}`); };
+  const goSection = (d) => {
+    const ns = sectionOrder[(secIdx + d + sectionOrder.length) % sectionOrder.length];
+    const first = sectionMeta[ns] && sectionMeta[ns].slotIds[0];
+    if (first) ctx.setFocus(`${ns}/${first}`);
+  };
+
+  React.useEffect(() => {
+    const k = (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
+      if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+      if (e.key === 'ArrowUp') { e.preventDefault(); goSection(-1); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); goSection(1); }
+    };
+    document.addEventListener('keydown', k);
+    return () => document.removeEventListener('keydown', k);
+  });
+
+  const { width = 260, height = 480, children } = artboard.props;
+  const [vp, setVp] = React.useState({ w: window.innerWidth, h: window.innerHeight });
+  React.useEffect(() => { const r = () => setVp({ w: window.innerWidth, h: window.innerHeight }); window.addEventListener('resize', r); return () => window.removeEventListener('resize', r); }, []);
+  const scale = Math.max(0.1, Math.min((vp.w - 200) / width, (vp.h - 260) / height, 2));
+
+  const [ddOpen, setDd] = React.useState(false);
+  const Arrow = ({ dir, onClick }) => (
+    <button onClick={(e) => { e.stopPropagation(); onClick(); }}
+      style={{ position: 'absolute', top: '50%', [dir]: 28, transform: 'translateY(-50%)',
+        border: 'none', background: 'rgba(255,255,255,.08)', color: 'rgba(255,255,255,.9)',
+        width: 44, height: 44, borderRadius: 22, fontSize: 18, cursor: 'pointer',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'background .15s' }}
+      onMouseEnter={(e) => (e.currentTarget.style.background = 'rgba(255,255,255,.18)')}
+      onMouseLeave={(e) => (e.currentTarget.style.background = 'rgba(255,255,255,.08)')}>
+      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+        <path d={dir === 'left' ? 'M11 3L5 9l6 6' : 'M7 3l6 6-6 6'} /></svg>
+    </button>
+  );
+
+  // Portal to body so position:fixed is the real viewport regardless of any
+  // transform on DesignCanvas's ancestors (including the canvas zoom itself).
+  return ReactDOM.createPortal(
+    <div onClick={() => ctx.setFocus(null)}
+      onWheel={(e) => e.preventDefault()}
+      style={{ position: 'fixed', inset: 0, zIndex: 100, background: 'rgba(24,20,16,.6)', backdropFilter: 'blur(14px)',
+        fontFamily: DC.font, color: '#fff' }}>
+
+      {/* top bar: section dropdown (left) · close (right) */}
+      <div onClick={(e) => e.stopPropagation()}
+        style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 72, display: 'flex', alignItems: 'flex-start', padding: '16px 20px 0', gap: 16 }}>
+        <div style={{ position: 'relative' }}>
+          <button onClick={() => setDd((o) => !o)}
+            style={{ border: 'none', background: 'transparent', color: '#fff', cursor: 'pointer', padding: '6px 8px',
+              borderRadius: 6, textAlign: 'left', fontFamily: 'inherit' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 18, fontWeight: 600, letterSpacing: -0.3 }}>{meta.title}</span>
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" style={{ opacity: .7 }}><path d="M2 4l3.5 3.5L9 4"/></svg>
+            </span>
+            {meta.subtitle && <span style={{ display: 'block', fontSize: 13, opacity: .6, fontWeight: 400, marginTop: 2 }}>{meta.subtitle}</span>}
+          </button>
+          {ddOpen && (
+            <div style={{ position: 'absolute', top: '100%', left: 0, marginTop: 4, background: '#2a251f', borderRadius: 8,
+              boxShadow: '0 8px 32px rgba(0,0,0,.4)', padding: 4, minWidth: 200, zIndex: 10 }}>
+              {sectionOrder.map((sid) => (
+                <button key={sid} onClick={() => { setDd(false); const f = sectionMeta[sid].slotIds[0]; if (f) ctx.setFocus(`${sid}/${f}`); }}
+                  style={{ display: 'block', width: '100%', textAlign: 'left', border: 'none', cursor: 'pointer',
+                    background: sid === sectionId ? 'rgba(255,255,255,.1)' : 'transparent', color: '#fff',
+                    padding: '8px 12px', borderRadius: 5, fontSize: 14, fontWeight: sid === sectionId ? 600 : 400, fontFamily: 'inherit' }}>
+                  {sectionMeta[sid].title}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <div style={{ flex: 1 }} />
+        <button onClick={() => ctx.setFocus(null)}
+          onMouseEnter={(e) => (e.currentTarget.style.background = 'rgba(255,255,255,.12)')}
+          onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+          style={{ border: 'none', background: 'transparent', color: 'rgba(255,255,255,.7)', width: 32, height: 32,
+            borderRadius: 16, fontSize: 20, cursor: 'pointer', lineHeight: 1, transition: 'background .12s' }}>×</button>
+      </div>
+
+      {/* card centered, label + index below — only the card itself stops
+          propagation so any backdrop click (including the margins around
+          the card) exits focus */}
+      <div
+        style={{ position: 'absolute', top: 64, bottom: 56, left: 100, right: 100, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
+        <div onClick={(e) => e.stopPropagation()} style={{ width: width * scale, height: height * scale, position: 'relative' }}>
+          <div style={{ width, height, transform: `scale(${scale})`, transformOrigin: 'top left', background: '#fff', borderRadius: 2, overflow: 'hidden',
+            boxShadow: '0 20px 80px rgba(0,0,0,.4)' }}>
+            {children || <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bbb' }}>{aid}</div>}
+          </div>
+        </div>
+        <div onClick={(e) => e.stopPropagation()} style={{ fontSize: 14, fontWeight: 500, opacity: .85, textAlign: 'center' }}>
+          {(sec.labels || {})[aid] ?? artboard.props.label}
+          <span style={{ opacity: .5, marginLeft: 10, fontVariantNumeric: 'tabular-nums' }}>{idx + 1} / {peers.length}</span>
+        </div>
+      </div>
+
+      <Arrow dir="left" onClick={() => go(-1)} />
+      <Arrow dir="right" onClick={() => go(1)} />
+
+      {/* dots */}
+      <div onClick={(e) => e.stopPropagation()}
+        style={{ position: 'absolute', bottom: 20, left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: 8 }}>
+        {peers.map((p, i) => (
+          <button key={p} onClick={() => ctx.setFocus(`${sectionId}/${p}`)}
+            style={{ border: 'none', padding: 0, cursor: 'pointer', width: 6, height: 6, borderRadius: 3,
+              background: i === idx ? '#fff' : 'rgba(255,255,255,.3)' }} />
+        ))}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// Post-it — absolute-positioned sticky note
+// ─────────────────────────────────────────────────────────────
+function DCPostIt({ children, top, left, right, bottom, rotate = -2, width = 180 }) {
+  return (
+    <div style={{
+      position: 'absolute', top, left, right, bottom, width,
+      background: DC.postitBg, padding: '14px 16px',
+      fontFamily: '"Comic Sans MS", "Marker Felt", "Segoe Print", cursive',
+      fontSize: 14, lineHeight: 1.4, color: DC.postitText,
+      boxShadow: '0 2px 8px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.08)',
+      transform: `rotate(${rotate}deg)`,
+      zIndex: 5,
+    }}>{children}</div>
+  );
+}
+
+Object.assign(window, { DesignCanvas, DCSection, DCArtboard, DCPostIt });
+
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== tweaks-panel.jsx ===== */
+
+// tweaks-panel.jsx
+// Reusable Tweaks shell + form-control helpers.
+//
+// Owns the host protocol (listens for __activate_edit_mode / __deactivate_edit_mode,
+// posts __edit_mode_available / __edit_mode_set_keys / __edit_mode_dismissed) so
+// individual prototypes don't re-roll it. Ships a consistent set of controls so you
+// don't hand-draw <input type="range">, segmented radios, steppers, etc.
+//
+// Usage (in an HTML file that loads React + Babel):
+//
+//   const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
+//     "primaryColor": "#D97757",
+//     "fontSize": 16,
+//     "density": "regular",
+//     "dark": false
+//   }/*EDITMODE-END*/;
+//
+//   function App() {
+//     const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
+//     return (
+//       <div style={{ fontSize: t.fontSize, color: t.primaryColor }}>
+//         Hello
+//         <TweaksPanel>
+//           <TweakSection label="Typography" />
+//           <TweakSlider label="Font size" value={t.fontSize} min={10} max={32} unit="px"
+//                        onChange={(v) => setTweak('fontSize', v)} />
+//           <TweakRadio  label="Density" value={t.density}
+//                        options={['compact', 'regular', 'comfy']}
+//                        onChange={(v) => setTweak('density', v)} />
+//           <TweakSection label="Theme" />
+//           <TweakColor  label="Primary" value={t.primaryColor}
+//                        onChange={(v) => setTweak('primaryColor', v)} />
+//           <TweakToggle label="Dark mode" value={t.dark}
+//                        onChange={(v) => setTweak('dark', v)} />
+//         </TweaksPanel>
+//       </div>
+//     );
+//   }
+//
+// ─────────────────────────────────────────────────────────────────────────────
+
+const __TWEAKS_STYLE = `
+  .twk-panel{position:fixed;right:16px;bottom:16px;z-index:2147483646;width:280px;
+    max-height:calc(100vh - 32px);display:flex;flex-direction:column;
+    background:rgba(250,249,247,.78);color:#29261b;
+    -webkit-backdrop-filter:blur(24px) saturate(160%);backdrop-filter:blur(24px) saturate(160%);
+    border:.5px solid rgba(255,255,255,.6);border-radius:14px;
+    box-shadow:0 1px 0 rgba(255,255,255,.5) inset,0 12px 40px rgba(0,0,0,.18);
+    font:11.5px/1.4 ui-sans-serif,system-ui,-apple-system,sans-serif;overflow:hidden}
+  .twk-hd{display:flex;align-items:center;justify-content:space-between;
+    padding:10px 8px 10px 14px;cursor:move;user-select:none}
+  .twk-hd b{font-size:12px;font-weight:600;letter-spacing:.01em}
+  .twk-x{appearance:none;border:0;background:transparent;color:rgba(41,38,27,.55);
+    width:22px;height:22px;border-radius:6px;cursor:default;font-size:13px;line-height:1}
+  .twk-x:hover{background:rgba(0,0,0,.06);color:#29261b}
+  .twk-body{padding:2px 14px 14px;display:flex;flex-direction:column;gap:10px;
+    overflow-y:auto;overflow-x:hidden;min-height:0;
+    scrollbar-width:thin;scrollbar-color:rgba(0,0,0,.15) transparent}
+  .twk-body::-webkit-scrollbar{width:8px}
+  .twk-body::-webkit-scrollbar-track{background:transparent;margin:2px}
+  .twk-body::-webkit-scrollbar-thumb{background:rgba(0,0,0,.15);border-radius:4px;
+    border:2px solid transparent;background-clip:content-box}
+  .twk-body::-webkit-scrollbar-thumb:hover{background:rgba(0,0,0,.25);
+    border:2px solid transparent;background-clip:content-box}
+  .twk-row{display:flex;flex-direction:column;gap:5px}
+  .twk-row-h{flex-direction:row;align-items:center;justify-content:space-between;gap:10px}
+  .twk-lbl{display:flex;justify-content:space-between;align-items:baseline;
+    color:rgba(41,38,27,.72)}
+  .twk-lbl>span:first-child{font-weight:500}
+  .twk-val{color:rgba(41,38,27,.5);font-variant-numeric:tabular-nums}
+
+  .twk-sect{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
+    color:rgba(41,38,27,.45);padding:10px 0 0}
+  .twk-sect:first-child{padding-top:0}
+
+  .twk-field{appearance:none;width:100%;height:26px;padding:0 8px;
+    border:.5px solid rgba(0,0,0,.1);border-radius:7px;
+    background:rgba(255,255,255,.6);color:inherit;font:inherit;outline:none}
+  .twk-field:focus{border-color:rgba(0,0,0,.25);background:rgba(255,255,255,.85)}
+  select.twk-field{padding-right:22px;
+    background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path fill='rgba(0,0,0,.5)' d='M0 0h10L5 6z'/></svg>");
+    background-repeat:no-repeat;background-position:right 8px center}
+
+  .twk-slider{appearance:none;-webkit-appearance:none;width:100%;height:4px;margin:6px 0;
+    border-radius:999px;background:rgba(0,0,0,.12);outline:none}
+  .twk-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;
+    width:14px;height:14px;border-radius:50%;background:#fff;
+    border:.5px solid rgba(0,0,0,.12);box-shadow:0 1px 3px rgba(0,0,0,.2);cursor:default}
+  .twk-slider::-moz-range-thumb{width:14px;height:14px;border-radius:50%;
+    background:#fff;border:.5px solid rgba(0,0,0,.12);box-shadow:0 1px 3px rgba(0,0,0,.2);cursor:default}
+
+  .twk-seg{position:relative;display:flex;padding:2px;border-radius:8px;
+    background:rgba(0,0,0,.06);user-select:none}
+  .twk-seg-thumb{position:absolute;top:2px;bottom:2px;border-radius:6px;
+    background:rgba(255,255,255,.9);box-shadow:0 1px 2px rgba(0,0,0,.12);
+    transition:left .15s cubic-bezier(.3,.7,.4,1),width .15s}
+  .twk-seg.dragging .twk-seg-thumb{transition:none}
+  .twk-seg button{appearance:none;position:relative;z-index:1;flex:1;border:0;
+    background:transparent;color:inherit;font:inherit;font-weight:500;min-height:22px;
+    border-radius:6px;cursor:default;padding:4px 6px;line-height:1.2;
+    overflow-wrap:anywhere}
+
+  .twk-toggle{position:relative;width:32px;height:18px;border:0;border-radius:999px;
+    background:rgba(0,0,0,.15);transition:background .15s;cursor:default;padding:0}
+  .twk-toggle[data-on="1"]{background:#34c759}
+  .twk-toggle i{position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;
+    background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}
+  .twk-toggle[data-on="1"] i{transform:translateX(14px)}
+
+  .twk-num{display:flex;align-items:center;height:26px;padding:0 0 0 8px;
+    border:.5px solid rgba(0,0,0,.1);border-radius:7px;background:rgba(255,255,255,.6)}
+  .twk-num-lbl{font-weight:500;color:rgba(41,38,27,.6);cursor:ew-resize;
+    user-select:none;padding-right:8px}
+  .twk-num input{flex:1;min-width:0;height:100%;border:0;background:transparent;
+    font:inherit;font-variant-numeric:tabular-nums;text-align:right;padding:0 8px 0 0;
+    outline:none;color:inherit;-moz-appearance:textfield}
+  .twk-num input::-webkit-inner-spin-button,.twk-num input::-webkit-outer-spin-button{
+    -webkit-appearance:none;margin:0}
+  .twk-num-unit{padding-right:8px;color:rgba(41,38,27,.45)}
+
+  .twk-btn{appearance:none;height:26px;padding:0 12px;border:0;border-radius:7px;
+    background:rgba(0,0,0,.78);color:#fff;font:inherit;font-weight:500;cursor:default}
+  .twk-btn:hover{background:rgba(0,0,0,.88)}
+  .twk-btn.secondary{background:rgba(0,0,0,.06);color:inherit}
+  .twk-btn.secondary:hover{background:rgba(0,0,0,.1)}
+
+  .twk-swatch{appearance:none;-webkit-appearance:none;width:56px;height:22px;
+    border:.5px solid rgba(0,0,0,.1);border-radius:6px;padding:0;cursor:default;
+    background:transparent;flex-shrink:0}
+  .twk-swatch::-webkit-color-swatch-wrapper{padding:0}
+  .twk-swatch::-webkit-color-swatch{border:0;border-radius:5.5px}
+  .twk-swatch::-moz-color-swatch{border:0;border-radius:5.5px}
+`;
+
+// ── useTweaks ───────────────────────────────────────────────────────────────
+// Single source of truth for tweak values. setTweak persists via the host
+// (__edit_mode_set_keys → host rewrites the EDITMODE block on disk).
+function useTweaks(defaults) {
+  const [values, setValues] = React.useState(defaults);
+  // Accepts either setTweak('key', value) or setTweak({ key: value, ... }) so a
+  // useState-style call doesn't write a "[object Object]" key into the persisted
+  // JSON block.
+  const setTweak = React.useCallback((keyOrEdits, val) => {
+    const edits = typeof keyOrEdits === 'object' && keyOrEdits !== null
+      ? keyOrEdits : { [keyOrEdits]: val };
+    setValues((prev) => ({ ...prev, ...edits }));
+    window.parent.postMessage({ type: '__edit_mode_set_keys', edits }, '*');
+  }, []);
+  return [values, setTweak];
+}
+
+// ── TweaksPanel ─────────────────────────────────────────────────────────────
+// Floating shell. Registers the protocol listener BEFORE announcing
+// availability — if the announce ran first, the host's activate could land
+// before our handler exists and the toolbar toggle would silently no-op.
+// The close button posts __edit_mode_dismissed so the host's toolbar toggle
+// flips off in lockstep; the host echoes __deactivate_edit_mode back which
+// is what actually hides the panel.
+function TweaksPanel({ title = 'Tweaks', children }) {
+  const [open, setOpen] = React.useState(false);
+  const dragRef = React.useRef(null);
+  const offsetRef = React.useRef({ x: 16, y: 16 });
+  const PAD = 16;
+
+  const clampToViewport = React.useCallback(() => {
+    const panel = dragRef.current;
+    if (!panel) return;
+    const w = panel.offsetWidth, h = panel.offsetHeight;
+    const maxRight = Math.max(PAD, window.innerWidth - w - PAD);
+    const maxBottom = Math.max(PAD, window.innerHeight - h - PAD);
+    offsetRef.current = {
+      x: Math.min(maxRight, Math.max(PAD, offsetRef.current.x)),
+      y: Math.min(maxBottom, Math.max(PAD, offsetRef.current.y)),
+    };
+    panel.style.right = offsetRef.current.x + 'px';
+    panel.style.bottom = offsetRef.current.y + 'px';
+  }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    clampToViewport();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', clampToViewport);
+      return () => window.removeEventListener('resize', clampToViewport);
+    }
+    const ro = new ResizeObserver(clampToViewport);
+    ro.observe(document.documentElement);
+    return () => ro.disconnect();
+  }, [open, clampToViewport]);
+
+  React.useEffect(() => {
+    const onMsg = (e) => {
+      const t = e?.data?.type;
+      if (t === '__activate_edit_mode') setOpen(true);
+      else if (t === '__deactivate_edit_mode') setOpen(false);
+    };
+    window.addEventListener('message', onMsg);
+    window.parent.postMessage({ type: '__edit_mode_available' }, '*');
+    return () => window.removeEventListener('message', onMsg);
+  }, []);
+
+  const dismiss = () => {
+    setOpen(false);
+    window.parent.postMessage({ type: '__edit_mode_dismissed' }, '*');
+  };
+
+  const onDragStart = (e) => {
+    const panel = dragRef.current;
+    if (!panel) return;
+    const r = panel.getBoundingClientRect();
+    const sx = e.clientX, sy = e.clientY;
+    const startRight = window.innerWidth - r.right;
+    const startBottom = window.innerHeight - r.bottom;
+    const move = (ev) => {
+      offsetRef.current = {
+        x: startRight - (ev.clientX - sx),
+        y: startBottom - (ev.clientY - sy),
+      };
+      clampToViewport();
+    };
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  };
+
+  if (!open) return null;
+  return (
+    <>
+      <style>{__TWEAKS_STYLE}</style>
+      <div ref={dragRef} className="twk-panel"
+           style={{ right: offsetRef.current.x, bottom: offsetRef.current.y }}>
+        <div className="twk-hd" onMouseDown={onDragStart}>
+          <b>{title}</b>
+          <button className="twk-x" aria-label="Close tweaks"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={dismiss}>✕</button>
+        </div>
+        <div className="twk-body">{children}</div>
+      </div>
+    </>
+  );
+}
+
+// ── Layout helpers ──────────────────────────────────────────────────────────
+
+function TweakSection({ label, children }) {
+  return (
+    <>
+      <div className="twk-sect">{label}</div>
+      {children}
+    </>
+  );
+}
+
+function TweakRow({ label, value, children, inline = false }) {
+  return (
+    <div className={inline ? 'twk-row twk-row-h' : 'twk-row'}>
+      <div className="twk-lbl">
+        <span>{label}</span>
+        {value != null && <span className="twk-val">{value}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+// ── Controls ────────────────────────────────────────────────────────────────
+
+function TweakSlider({ label, value, min = 0, max = 100, step = 1, unit = '', onChange }) {
+  return (
+    <TweakRow label={label} value={`${value}${unit}`}>
+      <input type="range" className="twk-slider" min={min} max={max} step={step}
+             value={value} onChange={(e) => onChange(Number(e.target.value))} />
+    </TweakRow>
+  );
+}
+
+function TweakToggle({ label, value, onChange }) {
+  return (
+    <div className="twk-row twk-row-h">
+      <div className="twk-lbl"><span>{label}</span></div>
+      <button type="button" className="twk-toggle" data-on={value ? '1' : '0'}
+              role="switch" aria-checked={!!value}
+              onClick={() => onChange(!value)}><i /></button>
+    </div>
+  );
+}
+
+function TweakRadio({ label, value, options, onChange }) {
+  const trackRef = React.useRef(null);
+  const [dragging, setDragging] = React.useState(false);
+  const opts = options.map((o) => (typeof o === 'object' ? o : { value: o, label: o }));
+  const idx = Math.max(0, opts.findIndex((o) => o.value === value));
+  const n = opts.length;
+
+  // The active value is read by pointer-move handlers attached for the lifetime
+  // of a drag — ref it so a stale closure doesn't fire onChange for every move.
+  const valueRef = React.useRef(value);
+  valueRef.current = value;
+
+  const segAt = (clientX) => {
+    const r = trackRef.current.getBoundingClientRect();
+    const inner = r.width - 4;
+    const i = Math.floor(((clientX - r.left - 2) / inner) * n);
+    return opts[Math.max(0, Math.min(n - 1, i))].value;
+  };
+
+  const onPointerDown = (e) => {
+    setDragging(true);
+    const v0 = segAt(e.clientX);
+    if (v0 !== valueRef.current) onChange(v0);
+    const move = (ev) => {
+      if (!trackRef.current) return;
+      const v = segAt(ev.clientX);
+      if (v !== valueRef.current) onChange(v);
+    };
+    const up = () => {
+      setDragging(false);
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  return (
+    <TweakRow label={label}>
+      <div ref={trackRef} role="radiogroup" onPointerDown={onPointerDown}
+           className={dragging ? 'twk-seg dragging' : 'twk-seg'}>
+        <div className="twk-seg-thumb"
+             style={{ left: `calc(2px + ${idx} * (100% - 4px) / ${n})`,
+                      width: `calc((100% - 4px) / ${n})` }} />
+        {opts.map((o) => (
+          <button key={o.value} type="button" role="radio" aria-checked={o.value === value}>
+            {o.label}
+          </button>
+        ))}
+      </div>
+    </TweakRow>
+  );
+}
+
+function TweakSelect({ label, value, options, onChange }) {
+  return (
+    <TweakRow label={label}>
+      <select className="twk-field" value={value} onChange={(e) => onChange(e.target.value)}>
+        {options.map((o) => {
+          const v = typeof o === 'object' ? o.value : o;
+          const l = typeof o === 'object' ? o.label : o;
+          return <option key={v} value={v}>{l}</option>;
+        })}
+      </select>
+    </TweakRow>
+  );
+}
+
+function TweakText({ label, value, placeholder, onChange }) {
+  return (
+    <TweakRow label={label}>
+      <input className="twk-field" type="text" value={value} placeholder={placeholder}
+             onChange={(e) => onChange(e.target.value)} />
+    </TweakRow>
+  );
+}
+
+function TweakNumber({ label, value, min, max, step = 1, unit = '', onChange }) {
+  const clamp = (n) => {
+    if (min != null && n < min) return min;
+    if (max != null && n > max) return max;
+    return n;
+  };
+  const startRef = React.useRef({ x: 0, val: 0 });
+  const onScrubStart = (e) => {
+    e.preventDefault();
+    startRef.current = { x: e.clientX, val: value };
+    const decimals = (String(step).split('.')[1] || '').length;
+    const move = (ev) => {
+      const dx = ev.clientX - startRef.current.x;
+      const raw = startRef.current.val + dx * step;
+      const snapped = Math.round(raw / step) * step;
+      onChange(clamp(Number(snapped.toFixed(decimals))));
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+  return (
+    <div className="twk-num">
+      <span className="twk-num-lbl" onPointerDown={onScrubStart}>{label}</span>
+      <input type="number" value={value} min={min} max={max} step={step}
+             onChange={(e) => onChange(clamp(Number(e.target.value)))} />
+      {unit && <span className="twk-num-unit">{unit}</span>}
+    </div>
+  );
+}
+
+function TweakColor({ label, value, onChange }) {
+  return (
+    <div className="twk-row twk-row-h">
+      <div className="twk-lbl"><span>{label}</span></div>
+      <input type="color" className="twk-swatch" value={value}
+             onChange={(e) => onChange(e.target.value)} />
+    </div>
+  );
+}
+
+function TweakButton({ label, onClick, secondary = false }) {
+  return (
+    <button type="button" className={secondary ? 'twk-btn secondary' : 'twk-btn'}
+            onClick={onClick}>{label}</button>
+  );
+}
+
+Object.assign(window, {
+  useTweaks, TweaksPanel, TweakSection, TweakRow,
+  TweakSlider, TweakToggle, TweakRadio, TweakSelect,
+  TweakText, TweakNumber, TweakColor, TweakButton,
+});
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== piqlo-kit.jsx ===== */
+// piqlo-kit.jsx — Hi-fi Piqlo wireframe primitives
+// SSENSE-restraint aesthetic: sharp corners, hairline rules, sentence-vs-CAPS hierarchy,
+// SF Pro everywhere except editorial serif. Photography is a warm-gray seamless
+// (#EFEAE3) with a single near-black abstract figure block (#2A2826) at center, 3:4.
+
+const PQ = {
+  ink: '#0A0A0A',
+  paper: '#FFFFFF',
+  off: '#FAFAF8',
+  muted: '#9A9A9A',
+  hairline: 'rgba(10,10,10,0.10)',
+  rule: 'rgba(10,10,10,0.18)',
+  sale: '#D62828',
+  green: '#1A8A4F',
+  peach: '#FFE7DC',
+  seamless: '#EFEAE3',     // photo backdrop
+  figure: '#2A2826',       // figure block
+  figureSoft: '#3A3633',
+  silver: '#C9C9C9',
+  gold: '#C8A24B',
+  atelier: '#0A0A0A',
+  sans: '"SF Pro Text", -apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+  display: '"SF Pro Display", -apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+  serif: '"New York", "Cardo", "Times New Roman", Georgia, serif',
+};
+
+// ─────────────────────────────────────────────────────────────
+// Frame — iPhone 16 Pro 393×852, status bar 9:41
+// ─────────────────────────────────────────────────────────────
+function PiqloFrame({ children, dark = false, scale = 1 }) {
+  const W = 393, H = 852;
+  return (
+    <div style={{
+      width: W * scale, height: H * scale, position: 'relative', flexShrink: 0,
+    }}>
+      <div style={{
+        width: W, height: H,
+        position: 'absolute', top: 0, left: 0,
+        transform: `scale(${scale})`, transformOrigin: 'top left',
+        background: dark ? PQ.ink : PQ.paper,
+        border: '1px solid ' + PQ.ink,
+        overflow: 'hidden',
+        fontFamily: PQ.sans, color: dark ? '#fff' : PQ.ink,
+        WebkitFontSmoothing: 'antialiased',
+      }}>
+        <PiqloStatusBar dark={dark}/>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function PiqloStatusBar({ dark = false }) {
+  const c = dark ? '#fff' : PQ.ink;
+  return (
+    <div style={{
+      position: 'absolute', top: 0, left: 0, right: 0, height: 54,
+      display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between',
+      padding: '0 22px 12px', zIndex: 30, pointerEvents: 'none',
+    }}>
+      <div style={{ fontFamily: PQ.sans, fontWeight: 600, fontSize: 16, color: c, letterSpacing: -0.2, lineHeight: 1 }}>9:41</div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <svg width="17" height="11" viewBox="0 0 17 11">
+          <rect x="0" y="7" width="3" height="4" fill={c}/>
+          <rect x="4.4" y="5" width="3" height="6" fill={c}/>
+          <rect x="8.8" y="2.5" width="3" height="8.5" fill={c}/>
+          <rect x="13.2" y="0" width="3" height="11" fill={c}/>
+        </svg>
+        <svg width="15" height="11" viewBox="0 0 15 11">
+          <path d="M7.5 3C9.6 3 11.5 3.8 12.9 5.2L13.9 4.2C12.2 2.5 10 1.5 7.5 1.5C5 1.5 2.8 2.5 1.1 4.2L2.1 5.2C3.5 3.8 5.4 3 7.5 3Z" fill={c}/>
+          <path d="M7.5 6.3C8.7 6.3 9.8 6.8 10.6 7.6L11.6 6.6C10.5 5.5 9 4.8 7.5 4.8C6 4.8 4.5 5.5 3.4 6.6L4.4 7.6C5.2 6.8 6.3 6.3 7.5 6.3Z" fill={c}/>
+          <circle cx="7.5" cy="9.5" r="1.3" fill={c}/>
+        </svg>
+        <svg width="25" height="12" viewBox="0 0 25 12">
+          <rect x="0.5" y="0.5" width="21" height="11" rx="2.5" stroke={c} fill="none" strokeWidth="0.8" opacity="0.5"/>
+          <rect x="2" y="2" width="18" height="8" fill={c}/>
+          <path d="M22.5 4V8C23.2 7.7 23.7 7 23.7 6C23.7 5 23.2 4.3 22.5 4Z" fill={c}/>
+        </svg>
+      </div>
+    </div>
+  );
+}
+
+// Top nav — text only: BACK left, BAG (n) right
+function TopNav({ left = 'BACK', right = 'BAG (0)', center, dark = false }) {
+  const c = dark ? '#fff' : PQ.ink;
+  return (
+    <div style={{
+      position: 'absolute', top: 54, left: 0, right: 0, height: 44,
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+      padding: '0 20px', zIndex: 12,
+      fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: c,
+    }}>
+      <div>{left}</div>
+      {center && <div style={{ fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>{center}</div>}
+      <div>{right}</div>
+    </div>
+  );
+}
+
+// Bottom tab bar — text only, 4 tabs, active = small dot above caps
+function TabBar({ active = 'HOME', dark = false }) {
+  const tabs = ['HOME', 'WISHLIST', 'SHOP', 'PROFILE'];
+  const c = dark ? '#fff' : PQ.ink;
+  const muted = dark ? 'rgba(255,255,255,0.5)' : PQ.muted;
+  return (
+    <div style={{
+      position: 'absolute', bottom: 0, left: 0, right: 0,
+      height: 78, paddingTop: 12, paddingBottom: 30,
+      borderTop: '1px solid ' + (dark ? 'rgba(255,255,255,0.18)' : PQ.hairline),
+      background: dark ? PQ.ink : PQ.paper,
+      display: 'flex', justifyContent: 'space-around', alignItems: 'flex-start',
+      zIndex: 20,
+    }}>
+      {tabs.map(t => (
+        <div key={t} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, paddingTop: 4 }}>
+          <div style={{ width: 3, height: 3, background: active === t ? c : 'transparent', borderRadius: 999 }}/>
+          <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, color: active === t ? c : muted }}>{t}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// Sticky bottom CTA bar — solid black 50/50 split or single
+function StickyBar({ children, height = 56, bottom = 34 }) {
+  return (
+    <div style={{
+      position: 'absolute', bottom, left: 0, right: 0, padding: '0 20px', zIndex: 25,
+    }}>
+      {children}
+    </div>
+  );
+}
+
+function StickyDualBlack({ left = 'SORT BY', right = 'FILTERS' }) {
+  return (
+    <StickyBar>
+      <div style={{ display: 'flex', height: 56, background: PQ.ink, color: '#fff' }}>
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.6 }}>{left}</div>
+        <div style={{ width: 1, background: 'rgba(255,255,255,0.18)' }}/>
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.6 }}>{right}</div>
+      </div>
+    </StickyBar>
+  );
+}
+
+function StickyPrimary({ children = 'ADD TO BAG', icon }) {
+  return (
+    <StickyBar>
+      <div style={{ display: 'flex', height: 56, gap: 8 }}>
+        <div style={{ flex: 1, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.6 }}>{children}</div>
+        {icon && <div style={{ width: 56, border: '1px solid ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{icon}</div>}
+      </div>
+    </StickyBar>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// Photo — warm-gray seamless backdrop, abstract figure block
+// kind: 'full' | 'three-quarter' | 'detail' | 'flat' | 'editorial' (square framing)
+// ─────────────────────────────────────────────────────────────
+function Photo({ w = '100%', h = 'auto', kind = 'three-quarter', ratio = '3/4', dark = false, accent }) {
+  const bg = accent || (dark ? PQ.figure : PQ.seamless);
+  const fig = dark ? PQ.seamless : PQ.figure;
+  return (
+    <div style={{
+      width: w, aspectRatio: h === 'auto' ? ratio : undefined, height: h === 'auto' ? undefined : h,
+      background: bg, position: 'relative', overflow: 'hidden', flexShrink: 0,
+    }}>
+      <FigureBlock kind={kind} color={fig}/>
+    </div>
+  );
+}
+
+function FigureBlock({ kind, color = PQ.figure }) {
+  // Center-positioned silhouette — rectangular torso, no head
+  const blocks = {
+    'full': { top: '14%', left: '35%', width: '30%', height: '72%' },
+    'three-quarter': { top: '20%', left: '32%', width: '36%', height: '64%' },
+    'detail': { top: '24%', left: '20%', width: '60%', height: '52%' },
+    'flat': { top: '18%', left: '22%', width: '56%', height: '60%' },
+    'editorial': { top: '16%', left: '28%', width: '44%', height: '68%' },
+    'shoe': { top: '38%', left: '22%', width: '56%', height: '24%' },
+    'bag': { top: '24%', left: '30%', width: '40%', height: '52%' },
+  };
+  const b = blocks[kind] || blocks['three-quarter'];
+  return (
+    <div style={{ position: 'absolute', ...b, background: color }}/>
+  );
+}
+
+// Brand circle (logo placeholder) — lighter neutral disc
+function BrandCircle({ size = 60, label }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+      <div style={{ width: size, height: size, borderRadius: 999, background: PQ.seamless, position: 'relative', overflow: 'hidden' }}>
+        <div style={{ position: 'absolute', top: '30%', left: '20%', right: '20%', bottom: '30%', background: PQ.figure }}/>
+      </div>
+      {label && <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.2, color: PQ.ink }}>{label}</div>}
+    </div>
+  );
+}
+
+// Product card (PLP cell) — image + designer + title + price
+function ProductCard({ designer = 'OUR LEGACY', title = 'Box-cut shirt', price = '₹18,500', sale, strike, ratio = '3/4', kind = 'three-quarter' }) {
+  return (
+    <div style={{ minWidth: 0 }}>
+      <Photo w="100%" ratio={ratio} kind={kind}/>
+      <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.2, marginTop: 8 }}>{designer}</div>
+      <div style={{ fontFamily: PQ.sans, fontSize: 11, marginTop: 2, color: PQ.ink, lineHeight: 1.3 }}>{title}</div>
+      <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 0.4, marginTop: 4, display: 'flex', gap: 6, alignItems: 'baseline' }}>
+        {sale ? (
+          <>
+            <span style={{ color: PQ.sale }}>{sale}</span>
+            <span style={{ color: PQ.muted, textDecoration: 'line-through' }}>{strike}</span>
+          </>
+        ) : (
+          <span>{price}</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Hairline rule
+function Rule({ inset = 0, color }) {
+  return <div style={{ height: 1, background: color || PQ.hairline, marginLeft: inset, marginRight: inset }}/>;
+}
+
+// Eyebrow
+function Eyebrow({ children, style = {} }) {
+  return (
+    <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.6, textTransform: 'uppercase', color: PQ.ink, ...style }}>
+      {children}
+    </div>
+  );
+}
+
+// Stepper for onboarding (01/06 in upper-left)
+function Stepper({ current = 1, total = 6 }) {
+  const c = String(current).padStart(2, '0');
+  const t = String(total).padStart(2, '0');
+  return (
+    <div style={{ position: 'absolute', top: 110, left: 20, fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.6, color: PQ.ink, zIndex: 10 }}>
+      {c} / {t}
+    </div>
+  );
+}
+
+// Filter chip (PLP top scroll)
+function Chip({ children, active = false, dark = false }) {
+  return (
+    <div style={{
+      height: 32, padding: '0 14px', display: 'flex', alignItems: 'center',
+      border: '1px solid ' + (active ? PQ.ink : PQ.rule),
+      background: active ? PQ.ink : 'transparent',
+      color: active ? '#fff' : PQ.ink,
+      fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4,
+      flexShrink: 0,
+    }}>{children}</div>
+  );
+}
+
+// Form field (single line)
+function Field({ label, value, placeholder, focus = false }) {
+  return (
+    <div style={{ borderBottom: '1px solid ' + (focus ? PQ.ink : PQ.rule), padding: '14px 0' }}>
+      <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, color: PQ.muted }}>{label}</div>
+      <div style={{ fontFamily: PQ.sans, fontSize: 16, marginTop: 6, color: value ? PQ.ink : PQ.muted }}>
+        {value || placeholder}
+        {focus && <span style={{ display: 'inline-block', width: 1.5, height: 18, background: PQ.ink, marginLeft: 2, verticalAlign: 'middle' }}/>}
+      </div>
+    </div>
+  );
+}
+
+// Atelier tier pill
+function TierPill({ tier = 'SILVER' }) {
+  const colors = { SILVER: PQ.silver, GOLD: PQ.gold, ATELIER: PQ.atelier };
+  const isAtelier = tier === 'ATELIER';
+  return (
+    <div style={{
+      height: 22, padding: '0 10px', display: 'inline-flex', alignItems: 'center',
+      border: '1px solid ' + (isAtelier ? PQ.ink : colors[tier]),
+      background: isAtelier ? PQ.ink : 'transparent',
+      color: isAtelier ? '#fff' : PQ.ink,
+      fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6,
+    }}>{tier}</div>
+  );
+}
+
+Object.assign(window, {
+  PQ, PiqloFrame, PiqloStatusBar, TopNav, TabBar, StickyBar, StickyDualBlack, StickyPrimary,
+  Photo, FigureBlock, BrandCircle, ProductCard, Rule, Eyebrow, Stepper, Chip, Field, TierPill,
+});
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== flow-a-auth.jsx ===== */
+// flow-a-auth.jsx — A1-A10 Auth + Onboarding
+
+// A1 SPLASH — minimal wordmark center
+function A1_Splash() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <div style={{ fontFamily: PQ.sans, fontSize: 18, letterSpacing: 6, fontWeight: 500 }}>PIQLO</div>
+      <div style={{ position: 'absolute', bottom: 60, left: 0, right: 0, textAlign: 'center', fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6, color: PQ.muted }}>
+        ESTD MMXXVI · MUMBAI
+      </div>
+    </div>
+  );
+}
+
+// A2 WELCOME — editorial photo bottom 60%
+function A2_Welcome() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted, marginBottom: 24 }}>PIQLO · SS26</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 48, lineHeight: '50px', fontWeight: 400, letterSpacing: -0.4 }}>
+          A wardrobe,<br/>not a feed.
+        </div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, lineHeight: 1.55, marginTop: 18, color: PQ.ink, maxWidth: 280 }}>
+          Brand-direct menswear, considered for the Indian climate and your closet.
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 360, left: 0, right: 0, height: 332 }}>
+        <Photo w="100%" h="100%" kind="three-quarter" ratio={null}/>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, display: 'flex', gap: 8, height: 56 }}>
+        <div style={{ flex: 1, border: '1px solid ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>SIGN IN</div>
+        <div style={{ flex: 1, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>CREATE ACCOUNT</div>
+      </div>
+    </div>
+  );
+}
+
+// A3 PHONE ENTRY
+function A3_Phone() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <div style={{ position: 'absolute', top: 130, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>SIGN IN OR CREATE ACCOUNT</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 30, marginTop: 14, lineHeight: '34px' }}>What's your number?</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 10 }}>We'll send you a one-time code.</div>
+        <div style={{ marginTop: 36, display: 'flex', gap: 12, alignItems: 'flex-end', borderBottom: '1px solid ' + PQ.ink, paddingBottom: 12 }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 18 }}>+91</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 18, flex: 1 }}>98765 43210<span style={{ display: 'inline-block', width: 1.5, height: 20, background: PQ.ink, marginLeft: 2, verticalAlign: 'middle' }}/></div>
+        </div>
+        <div style={{ marginTop: 14, fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, lineHeight: 1.55 }}>
+          By continuing you agree to our Terms and Privacy Policy.
+        </div>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>SEND CODE</div>
+    </div>
+  );
+}
+
+// A4 OTP
+function A4_OTP() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <div style={{ position: 'absolute', top: 130, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>VERIFY</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 30, marginTop: 14, lineHeight: '34px' }}>Enter the code.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 10 }}>Sent to +91 98765 43210 · <span style={{ color: PQ.ink, textDecoration: 'underline' }}>Edit</span></div>
+        <div style={{ display: 'flex', gap: 10, marginTop: 36 }}>
+          {[4,2,8,1,'',''].map((d,i) => (
+            <div key={i} style={{ flex: 1, height: 56, borderBottom: '1.5px solid ' + (i===4 ? PQ.ink : PQ.rule), display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: PQ.sans, fontSize: 22 }}>
+              {d !== '' ? d : (i===4 ? <span style={{ display: 'inline-block', width: 1.5, height: 22, background: PQ.ink }}/> : '')}
+            </div>
+          ))}
+        </div>
+        <div style={{ marginTop: 24, fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: PQ.muted }}>RESEND IN 00:42</div>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>VERIFY</div>
+    </div>
+  );
+}
+
+// A5 ONBOARDING HERO — 01/06
+function A5_OnboardHero() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="" right="SKIP"/>
+      <Stepper current={1} total={6}/>
+      <div style={{ position: 'absolute', top: 152, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>LET'S BUILD YOUR PROFILE</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 14, lineHeight: '36px' }}>
+          A few questions.<br/>Better recommendations.
+        </div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, color: PQ.ink, marginTop: 14, lineHeight: 1.5 }}>
+          Six steps. About a minute. You can skip and come back later.
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 380, left: 20, right: 20, height: 320 }}>
+        <Photo w="100%" h="100%" kind="full" ratio={null}/>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>BEGIN</div>
+    </div>
+  );
+}
+
+// A6a STYLE DNA card 1 (A/B looks)
+function A6a_StyleDNA1() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="SKIP"/>
+      <Stepper current={2} total={6}/>
+      <div style={{ position: 'absolute', top: 150, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>STYLE DNA · 01 / 06</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 26, marginTop: 12, lineHeight: '30px' }}>Which feels more like you?</div>
+      </div>
+      <div style={{ position: 'absolute', top: 244, left: 20, right: 20, display: 'flex', gap: 8 }}>
+        <div style={{ flex: 1 }}>
+          <Photo w="100%" ratio="3/4" kind="three-quarter"/>
+          <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginTop: 10, textAlign: 'center' }}>A · TAILORED</div>
+        </div>
+        <div style={{ flex: 1 }}>
+          <Photo w="100%" ratio="3/4" kind="full"/>
+          <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginTop: 10, textAlign: 'center' }}>B · RELAXED</div>
+        </div>
+      </div>
+      <div style={{ position: 'absolute', bottom: 134, left: 20, right: 20, fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, color: PQ.muted, textAlign: 'center' }}>TAP OR SWIPE</div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 4, background: PQ.hairline }}>
+        <div style={{ width: '17%', height: '100%', background: PQ.ink }}/>
+      </div>
+    </div>
+  );
+}
+
+// A6b STYLE DNA card 2
+function A6b_StyleDNA2() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="SKIP"/>
+      <Stepper current={2} total={6}/>
+      <div style={{ position: 'absolute', top: 150, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>STYLE DNA · 02 / 06</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 26, marginTop: 12, lineHeight: '30px' }}>And this pair?</div>
+      </div>
+      <div style={{ position: 'absolute', top: 244, left: 20, right: 20, display: 'flex', gap: 8 }}>
+        <div style={{ flex: 1 }}>
+          <Photo w="100%" ratio="3/4" kind="editorial" accent="#E8E2D7"/>
+          <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginTop: 10, textAlign: 'center' }}>A · QUIET</div>
+        </div>
+        <div style={{ flex: 1 }}>
+          <Photo w="100%" ratio="3/4" kind="full" accent="#D9D2C5"/>
+          <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginTop: 10, textAlign: 'center' }}>B · STATEMENT</div>
+        </div>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 4, background: PQ.hairline }}>
+        <div style={{ width: '34%', height: '100%', background: PQ.ink }}/>
+      </div>
+    </div>
+  );
+}
+
+// A6c STYLE DNA final (results card)
+function A6c_StyleDNAFinal() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <Stepper current={2} total={6}/>
+      <div style={{ position: 'absolute', top: 150, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>STYLE DNA · COMPLETE</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 14, lineHeight: '36px' }}>You read like<br/>The Quiet Tailor.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 14, lineHeight: 1.55, color: PQ.ink }}>
+          Soft tailoring, neutral palette, considered fabrics. We'll surface labels that match.
+        </div>
+      </div>
+      {/* Radar / 5-axis chart */}
+      <div style={{ position: 'absolute', top: 360, left: 20, right: 20, height: 220, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {[['TAILORED', 0.82],['MINIMAL', 0.74],['ARCHIVE', 0.55],['UTILITY', 0.42],['STREET', 0.21]].map(([k, v]) => (
+          <div key={k}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4 }}>
+              <span>{k}</span><span style={{ color: PQ.muted }}>{Math.round(v*100)}%</span>
+            </div>
+            <div style={{ height: 2, background: PQ.hairline, marginTop: 6 }}>
+              <div style={{ width: `${v*100}%`, height: '100%', background: PQ.ink }}/>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>CONTINUE</div>
+    </div>
+  );
+}
+
+// A7 BODY TYPE
+function A7_BodyType() {
+  const types = [
+    { k: 'FLAT', desc: 'Lean torso, narrow shoulders' },
+    { k: 'AVERAGE', desc: 'Balanced, slight taper' },
+    { k: 'ROUND', desc: 'Fuller chest and midsection' },
+  ];
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="SKIP"/>
+      <Stepper current={3} total={6}/>
+      <div style={{ position: 'absolute', top: 152, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>BODY TYPE · BASIC</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 28, marginTop: 12, lineHeight: '32px' }}>Which silhouette<br/>fits closest?</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 8 }}>You can refine this later in Advanced.</div>
+      </div>
+      {/* segmented BASIC | ADVANCED */}
+      <div style={{ position: 'absolute', top: 286, left: 20, right: 20, display: 'flex', height: 36, border: '1px solid ' + PQ.ink }}>
+        <div style={{ flex: 1, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, letterSpacing: 1.4 }}>BASIC</div>
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, letterSpacing: 1.4 }}>ADVANCED</div>
+      </div>
+      <div style={{ position: 'absolute', top: 346, left: 20, right: 20, display: 'flex', gap: 8 }}>
+        {types.map((t, i) => (
+          <div key={t.k} style={{ flex: 1, border: '1px solid ' + (i===1 ? PQ.ink : PQ.rule), padding: '14px 10px', position: 'relative' }}>
+            {i===1 && <div style={{ position: 'absolute', top: -1, right: -1, width: 12, height: 12, background: PQ.ink }}/>}
+            <div style={{ width: '100%', aspectRatio: '3/4', background: PQ.seamless, position: 'relative' }}>
+              <FigureBlock kind={i===0 ? 'three-quarter' : i===1 ? 'full' : 'editorial'}/>
+            </div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginTop: 10, textAlign: 'center' }}>{t.k}</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, color: PQ.muted, marginTop: 4, textAlign: 'center', lineHeight: 1.4 }}>{t.desc}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>SAVE AND CONTINUE</div>
+    </div>
+  );
+}
+
+// A8 SIZE PREFERENCE
+function A8_Sizes() {
+  const Row = ({ label, sizes, selected }) => (
+    <div style={{ marginBottom: 28 }}>
+      <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginBottom: 12 }}>{label}</div>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        {sizes.map(s => (
+          <div key={s} style={{
+            minWidth: 44, height: 44, padding: '0 10px',
+            border: '1px solid ' + (s === selected ? PQ.ink : PQ.rule),
+            background: s === selected ? PQ.ink : 'transparent',
+            color: s === selected ? '#fff' : PQ.ink,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontFamily: PQ.sans, fontSize: 12, letterSpacing: 0.5,
+          }}>{s}</div>
+        ))}
+      </div>
+    </div>
+  );
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="SKIP"/>
+      <Stepper current={4} total={6}/>
+      <div style={{ position: 'absolute', top: 152, left: 20, right: 20, bottom: 134, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>SIZE PROFILE</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 28, marginTop: 12, lineHeight: '32px', marginBottom: 32 }}>Your usual sizes.</div>
+        <Row label="TOP" sizes={['XS','S','M','L','XL','XXL']} selected="M"/>
+        <Row label="BOTTOM (WAIST IN)" sizes={['28','30','32','34','36','38']} selected="32"/>
+        <Row label="SHOE (UK)" sizes={['7','8','9','10','11','12']} selected="9"/>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>CONTINUE</div>
+    </div>
+  );
+}
+
+// A9 NOTIFICATIONS
+function A9_Notifications() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="SKIP"/>
+      <Stepper current={5} total={6}/>
+      <div style={{ position: 'absolute', top: 152, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>STAY IN THE LOOP</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 30, marginTop: 14, lineHeight: '34px' }}>Drops, restocks,<br/>order updates.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 14, lineHeight: 1.55 }}>
+          We'll only notify you about things you're following. No noise.
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 380, left: 20, right: 20 }}>
+        {[['DROPS', 'New releases from your followed brands', true],
+          ['RESTOCKS', 'When wishlisted items come back', true],
+          ['ORDERS', 'Confirmation, shipping, delivery', true],
+          ['EDITORIAL', 'New stories and lookbooks', false]].map(([k, d, on], i) => (
+          <div key={k} style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '16px 0', display: 'flex', alignItems: 'center', gap: 14 }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>{k}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 4 }}>{d}</div>
+            </div>
+            <div style={{ width: 40, height: 22, border: '1px solid ' + PQ.ink, background: on ? PQ.ink : 'transparent', position: 'relative' }}>
+              <div style={{ position: 'absolute', top: 1, left: on ? 19 : 1, width: 18, height: 18, background: on ? '#fff' : PQ.ink }}/>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>ALLOW NOTIFICATIONS</div>
+    </div>
+  );
+}
+
+// A10 ONBOARDING COMPLETE
+function A10_Complete() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <Stepper current={6} total={6}/>
+      <div style={{ position: 'absolute', top: 200, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted }}>ALL SET</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 44, marginTop: 16, lineHeight: '46px', letterSpacing: -0.4 }}>
+          Welcome,<br/>Arjun.
+        </div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 14, marginTop: 18, lineHeight: 1.55, maxWidth: 300 }}>
+          Your profile is ready. The first edit is curated to your style DNA — Quiet Tailor.
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 480, left: 20, right: 20, height: 200 }}>
+        <Photo w="100%" h="100%" kind="three-quarter" ratio={null}/>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>ENTER PIQLO</div>
+    </div>
+  );
+}
+
+Object.assign(window, {
+  A1_Splash, A2_Welcome, A3_Phone, A4_OTP, A5_OnboardHero,
+  A6a_StyleDNA1, A6b_StyleDNA2, A6c_StyleDNAFinal,
+  A7_BodyType, A8_Sizes, A9_Notifications, A10_Complete,
+});
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== flow-b-home.jsx ===== */
+// flow-b-home.jsx — B1-B6 Home tab
+
+function HomeHeader({ tab = 'HOME' }) {
+  return (
+    <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between', zIndex: 10,
+      borderBottom: '1px solid ' + PQ.hairline, background: PQ.paper }}>
+      <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>MEN ▾</div>
+      <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>PIQLO</div>
+      <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>BAG (2)</div>
+    </div>
+  );
+}
+
+// B1 HOME default
+function B1_HomeDefault() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <HomeHeader/>
+      <div style={{ position: 'absolute', top: 98, bottom: 78, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '20px 20px 0' }}>
+          <Eyebrow style={{ color: PQ.muted, marginBottom: 10 }}>01 / THIS WEEK IN MENSWEAR</Eyebrow>
+          <Photo w="100%" ratio="4/5" kind="full"/>
+          <div style={{ fontFamily: PQ.serif, fontSize: 26, lineHeight: '30px', marginTop: 14 }}>The tailored tee.</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 4, letterSpacing: 0.4 }}>READ THE ISSUE →</div>
+        </div>
+        <div style={{ marginTop: 36 }}>
+          <div style={{ padding: '0 20px' }}><Eyebrow style={{ color: PQ.muted }}>02 / HOUSES</Eyebrow></div>
+          <div style={{ display: 'flex', gap: 16, padding: '14px 20px 0', overflow: 'hidden' }}>
+            {['ALD','LEMAIRE','OUR LEG','MARGIELA','RICK O','JIL S'].map(b => <BrandCircle key={b} size={64} label={b}/>)}
+          </div>
+        </div>
+        <div style={{ marginTop: 36, padding: '0 20px' }}>
+          <Eyebrow style={{ color: PQ.muted }}>03 / NEW ARRIVALS</Eyebrow>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4, marginTop: 14 }}>
+            <ProductCard designer="OUR LEGACY" title="Box-cut shirt" price="₹18,500"/>
+            <ProductCard designer="LEMAIRE" title="Twisted trouser" price="₹32,400" kind="full"/>
+            <ProductCard designer="ALD" title="Polo knit" price="₹24,900" kind="editorial"/>
+          </div>
+        </div>
+        <div style={{ marginTop: 32, padding: '0 20px' }}>
+          <Eyebrow style={{ color: PQ.muted }}>04 / THE DROP</Eyebrow>
+          <div style={{ position: 'relative', marginTop: 14, background: PQ.ink, color: '#fff', padding: '20px 20px 24px' }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>FRI · 10:00 IST</div>
+            <div style={{ fontFamily: PQ.serif, fontSize: 26, marginTop: 10 }}>Cotton Atelier</div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 18 }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.6, color: 'rgba(255,255,255,0.7)' }}>OPENS IN</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 16, letterSpacing: 1, color: '#fff' }}>02 : 14 : 38 : 12</div>
+            </div>
+          </div>
+        </div>
+        <div style={{ height: 30 }}/>
+      </div>
+      <TabBar active="HOME"/>
+    </div>
+  );
+}
+
+// B2 HOME with peach offer banner
+function B2_HomeOffer() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <HomeHeader/>
+      <div style={{ position: 'absolute', top: 98, bottom: 78, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ background: PQ.peach, padding: '14px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid ' + PQ.hairline }}>
+          <div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>FREE DELIVERY · ABOVE ₹3,000</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, marginTop: 4, color: PQ.ink }}>Use code WELCOME · 10% off your first order</div>
+          </div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 16, lineHeight: 1, color: PQ.ink }}>×</div>
+        </div>
+        <div style={{ padding: '20px 20px 0' }}>
+          <Eyebrow style={{ color: PQ.muted, marginBottom: 10 }}>01 / THIS WEEK</Eyebrow>
+          <Photo w="100%" ratio="4/5" kind="three-quarter"/>
+          <div style={{ fontFamily: PQ.serif, fontSize: 26, lineHeight: '30px', marginTop: 14 }}>The monsoon coat.</div>
+        </div>
+        <div style={{ marginTop: 28, padding: '0 20px' }}>
+          <Eyebrow style={{ color: PQ.muted }}>02 / NEW ARRIVALS</Eyebrow>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4, marginTop: 14 }}>
+            <ProductCard designer="LEMAIRE" title="Belted parka" price="₹64,000"/>
+            <ProductCard designer="MARGIELA" title="Trench" price="₹89,500" kind="full"/>
+            <ProductCard designer="JIL SANDER" title="Wool coat" price="₹98,000"/>
+          </div>
+        </div>
+        <div style={{ marginTop: 28, padding: '0 20px' }}>
+          <Eyebrow style={{ color: PQ.muted }}>03 / FOR YOU</Eyebrow>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, marginTop: 14 }}>
+            <ProductCard designer="ALD" title="Sport polo" price="₹14,500" kind="three-quarter"/>
+            <ProductCard designer="RICK OWENS" title="Cargo" price="₹52,000" kind="full"/>
+          </div>
+        </div>
+        <div style={{ height: 30 }}/>
+      </div>
+      <TabBar active="HOME"/>
+    </div>
+  );
+}
+
+// B3 DROP CALENDAR
+function B3_DropCalendar() {
+  const drops = [
+    ['DROP 04', 'Cotton Atelier', 'FRI 26 APR · 10:00', 'LIVE'],
+    ['DROP 05', 'Indigo Project', 'FRI 03 MAY · 10:00', '7 DAYS'],
+    ['DROP 06', 'White Shirt Edit', 'FRI 10 MAY · 10:00', '14 DAYS'],
+    ['DROP 07', 'Monsoon Knits', 'FRI 17 MAY · 10:00', '21 DAYS'],
+  ];
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 78, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>SCHEDULE</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 12, lineHeight: '34px' }}>Drop calendar.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 8 }}>April — June 2026</div>
+        <div style={{ marginTop: 26 }}>
+          {drops.map(([code, name, when, status], i) => (
+            <div key={i} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '20px 0', display: 'flex', gap: 14 }}>
+              <div style={{ width: 96, aspectRatio: '3/4', flexShrink: 0 }}>
+                <Photo w="100%" h="100%" kind={i%2 ? 'full' : 'editorial'} ratio={null}/>
+              </div>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6, color: PQ.muted }}>{code}</div>
+                <div style={{ fontFamily: PQ.serif, fontSize: 20, marginTop: 4 }}>{name}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.ink, marginTop: 6 }}>{when}</div>
+                <div style={{ marginTop: 12, display: 'inline-block', fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, padding: '4px 8px', border: '1px solid ' + (status === 'LIVE' ? PQ.sale : PQ.ink), color: status === 'LIVE' ? PQ.sale : PQ.ink }}>{status === 'LIVE' ? '● LIVE NOW' : 'NOTIFY ME'}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <TabBar active="HOME"/>
+    </div>
+  );
+}
+
+// B4 DROP DETAIL
+function B4_DropDetail() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)" dark/>
+      <div style={{ position: 'absolute', top: 0, bottom: 78, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ position: 'relative', width: '100%', height: 466 }}>
+          <Photo w="100%" h="100%" kind="full" ratio={null} dark/>
+          <div style={{ position: 'absolute', top: 110, left: 20, right: 20 }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6, color: '#fff' }}>DROP 04 · LIVE</div>
+          </div>
+          <div style={{ position: 'absolute', bottom: 24, left: 20, right: 20 }}>
+            <div style={{ fontFamily: PQ.serif, fontSize: 44, color: '#fff', lineHeight: '46px' }}>Cotton<br/>Atelier.</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, color: 'rgba(255,255,255,0.7)', marginTop: 12 }}>16 PIECES · ENDS SUN 23:59</div>
+          </div>
+        </div>
+        <div style={{ padding: '24px 20px 0' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 13, lineHeight: 1.65, color: PQ.ink }}>
+            A capsule of sixteen pieces in heavyweight Indian cotton — woven in Erode, cut in Mumbai. Limited to 200 per piece.
+          </div>
+          <div style={{ marginTop: 28 }}>
+            <Eyebrow style={{ color: PQ.muted }}>THE PIECES</Eyebrow>
+            <div style={{ display: 'flex', gap: 8, marginTop: 14, overflow: 'hidden' }}>
+              {['Tee','Shirt','Trouser','Jacket'].map((p,i) => (
+                <div key={p} style={{ width: 130, flexShrink: 0 }}>
+                  <Photo w="100%" ratio="3/4" kind={['three-quarter','full','editorial','flat'][i]}/>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.2, marginTop: 8 }}>PIQLO</div>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 11, marginTop: 2 }}>{p}</div>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 10, marginTop: 4 }}>₹{[2400,4800,6500,12000][i]}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div style={{ height: 40 }}/>
+        </div>
+      </div>
+      <TabBar active="HOME"/>
+    </div>
+  );
+}
+
+// B5 EDITORIAL COLLECTION
+function B5_Editorial() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)"/>
+      <div style={{ position: 'absolute', top: 98, bottom: 0, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '14px 20px 0' }}>
+          <Eyebrow style={{ color: PQ.muted }}>ISSUE 03 · APRIL 2026</Eyebrow>
+          <div style={{ fontFamily: PQ.serif, fontSize: 38, lineHeight: '40px', marginTop: 14, letterSpacing: -0.3 }}>The tailored<br/>tee.</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 14 }}>BY MEHER BAJWA · 6 MIN READ</div>
+        </div>
+        <div style={{ width: '100%', aspectRatio: '4/5', marginTop: 24 }}>
+          <Photo w="100%" h="100%" kind="full" ratio={null}/>
+        </div>
+        <div style={{ padding: '24px 20px 0' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 14, lineHeight: 1.7, color: PQ.ink }}>
+            For decades the t-shirt has been the loudest quiet garment in menswear. We trace its turn from undergarment to artefact, and pick eight that get the proportions right.
+          </div>
+          <div style={{ marginTop: 28 }}>
+            <Eyebrow style={{ color: PQ.muted }}>SHOP THE STORY</Eyebrow>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, marginTop: 14 }}>
+              <ProductCard designer="ALD" title="Crewneck" price="₹4,500"/>
+              <ProductCard designer="LEMAIRE" title="Boxy tee" price="₹6,200" kind="full"/>
+            </div>
+          </div>
+          <div style={{ height: 60 }}/>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// B6 BRAND DETAIL
+function B6_Brand() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)"/>
+      <div style={{ position: 'absolute', top: 98, bottom: 78, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '24px 20px 0' }}>
+          <Eyebrow style={{ color: PQ.muted }}>HOUSE</Eyebrow>
+          <div style={{ fontFamily: PQ.serif, fontSize: 36, marginTop: 12 }}>Lemaire</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 6 }}>PARIS · ESTD 2014 · 87 PIECES</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 13, lineHeight: 1.6, marginTop: 14 }}>
+            Founded by Christophe Lemaire, the house specialises in soft tailoring and easy proportions. <span style={{ textDecoration: 'underline' }}>Read more</span>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8, padding: '24px 20px 0', overflow: 'hidden' }}>
+          {['ALL','OUTERWEAR','SHIRTS','TROUSERS','KNITS','BAGS'].map((c,i) => (
+            <Chip key={c} active={i===0}>{c}</Chip>
+          ))}
+        </div>
+        <div style={{ padding: '20px 20px 0' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
+            <ProductCard designer="LEMAIRE" title="Twisted trouser" price="₹32,400"/>
+            <ProductCard designer="LEMAIRE" title="Boxy tee" price="₹6,200" kind="full"/>
+            <ProductCard designer="LEMAIRE" title="Belted parka" price="₹64,000" kind="editorial"/>
+            <ProductCard designer="LEMAIRE" title="Wool scarf" price="₹12,800"/>
+          </div>
+          <div style={{ height: 30 }}/>
+        </div>
+      </div>
+      <TabBar active="HOME"/>
+    </div>
+  );
+}
+
+Object.assign(window, { B1_HomeDefault, B2_HomeOffer, B3_DropCalendar, B4_DropDetail, B5_Editorial, B6_Brand });
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== flow-c-shop.jsx ===== */
+// flow-c-shop.jsx — C1-C9 Shop + PDP
+
+// C1 SHOP ROOT
+function C1_ShopRoot() {
+  const cats = [
+    ['NEW ARRIVALS', null],
+    ['CLOTHING', '342'],
+    ['SHOES', '128'],
+    ['BAGS', '64'],
+    ['ACCESSORIES', '212'],
+    ['UNDERWEAR & LOUNGE', '38'],
+  ];
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', zIndex: 10,
+        borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>MEN ▾</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>SHOP</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>BAG (2)</div>
+      </div>
+      <div style={{ position: 'absolute', top: 98, bottom: 78, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '0 20px' }}>
+          {cats.map(([k, n], i) => (
+            <div key={k} style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 14, letterSpacing: 1.4 }}>{k}</div>
+              <div style={{ display: 'flex', gap: 14, alignItems: 'center' }}>
+                {n && <div style={{ fontFamily: PQ.sans, fontSize: 10, color: PQ.muted, letterSpacing: 1.2 }}>{n}</div>}
+                <div style={{ fontFamily: PQ.sans, fontSize: 14, color: PQ.muted }}>+</div>
+              </div>
+            </div>
+          ))}
+          <div style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 14, letterSpacing: 1.4, color: PQ.sale }}>SALE</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 10, color: PQ.sale, letterSpacing: 1.2 }}>UP TO 60% OFF</div>
+          </div>
+          <div style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 14, letterSpacing: 1.4, color: PQ.sale }}>PRIVATE SALE</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, color: PQ.sale, letterSpacing: 1.4, border: '1px solid ' + PQ.sale, padding: '3px 6px' }}>ATELIER ONLY</div>
+          </div>
+          <div style={{ padding: '20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 14, letterSpacing: 1.4 }}>GIFT CARDS</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 14, color: PQ.muted }}>→</div>
+          </div>
+        </div>
+      </div>
+      <TabBar active="SHOP"/>
+    </div>
+  );
+}
+
+// C2 PLP DEFAULT
+function PLPHeader({ title = 'CLOTHING', count = '342' }) {
+  return (
+    <div style={{ position: 'absolute', top: 54, left: 0, right: 0, zIndex: 8 }}>
+      <div style={{ height: 44, padding: '0 20px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>BACK</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>{title} · {count}</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>BAG (2)</div>
+      </div>
+    </div>
+  );
+}
+
+function C2_PLP() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <PLPHeader/>
+      <div style={{ position: 'absolute', top: 98, height: 50, left: 0, right: 0, padding: '10px 20px', borderBottom: '1px solid ' + PQ.hairline, background: PQ.paper, zIndex: 7 }}>
+        <div style={{ display: 'flex', gap: 8, overflow: 'hidden' }}>
+          {['DESIGNER','SIZE','COLOR','PRICE','MATERIAL'].map(c => <Chip key={c}>{c} ▾</Chip>)}
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 148, bottom: 90, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 2 }}>
+          {[
+            ['OUR LEGACY','Box-cut shirt','₹18,500','three-quarter'],
+            ['LEMAIRE','Twisted trouser','₹32,400','full'],
+            ['ALD','Polo knit','₹24,900','editorial'],
+            ['MARGIELA','German trainer','₹64,500','shoe'],
+            ['JIL SANDER','Wool coat','₹98,000','full'],
+            ['RICK OWENS','Leather cargo','₹1,24,000','three-quarter'],
+            ['LEMAIRE','Belted parka','₹64,000','editorial'],
+            ['ALD','Crewneck tee','₹4,500','three-quarter'],
+            ['OUR LEGACY','Box trouser','₹22,800','full'],
+            ['MARGIELA','Tabi sneaker','₹78,000','shoe'],
+            ['JIL SANDER','Cotton shirt','₹38,000','three-quarter'],
+            ['LEMAIRE','Wool scarf','₹12,800','flat'],
+          ].map(([d,t,p,k], i) => (
+            <ProductCard key={i} designer={d} title={t} price={p} kind={k}/>
+          ))}
+        </div>
+        <div style={{ height: 16 }}/>
+      </div>
+      <StickyDualBlack/>
+    </div>
+  );
+}
+
+// C3 PLP with applied filter pill
+function C3_PLPFiltered() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <PLPHeader title="CLOTHING" count="14"/>
+      <div style={{ position: 'absolute', top: 98, height: 50, left: 0, right: 0, padding: '10px 20px', borderBottom: '1px solid ' + PQ.hairline, background: PQ.paper, zIndex: 7 }}>
+        <div style={{ display: 'flex', gap: 8, overflow: 'hidden' }}>
+          <div style={{ height: 32, padding: '0 8px 0 12px', display: 'flex', alignItems: 'center', gap: 8, background: PQ.ink, color: '#fff', fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, flexShrink: 0 }}>
+            SIMONE ROCHA <span style={{ fontSize: 14 }}>×</span>
+          </div>
+          <Chip>SIZE ▾</Chip>
+          <Chip>COLOR ▾</Chip>
+          <Chip>PRICE ▾</Chip>
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 148, bottom: 90, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 2 }}>
+          {[
+            ['SIMONE ROCHA','Pleated wool trouser','₹78,500','full'],
+            ['SIMONE ROCHA','Bow shirt','₹54,000','three-quarter'],
+            ['SIMONE ROCHA','Tweed jacket','₹1,12,000','editorial'],
+            ['SIMONE ROCHA','Beaded knit','₹68,000','three-quarter'],
+            ['SIMONE ROCHA','Lace cardigan','₹62,000','full'],
+            ['SIMONE ROCHA','Pearl tee','₹34,500','three-quarter'],
+          ].map(([d,t,p,k], i) => (
+            <ProductCard key={i} designer={d} title={t} price={p} kind={k}/>
+          ))}
+        </div>
+      </div>
+      <StickyDualBlack/>
+    </div>
+  );
+}
+
+// C4 PLP empty
+function C4_PLPEmpty() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <PLPHeader title="CLOTHING" count="0"/>
+      <div style={{ position: 'absolute', top: 98, height: 50, left: 0, right: 0, padding: '10px 20px', borderBottom: '1px solid ' + PQ.hairline, background: PQ.paper, zIndex: 7 }}>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ height: 32, padding: '0 8px 0 12px', display: 'flex', alignItems: 'center', gap: 8, background: PQ.ink, color: '#fff', fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4 }}>
+            RICK OWENS <span style={{ fontSize: 14 }}>×</span>
+          </div>
+          <div style={{ height: 32, padding: '0 8px 0 12px', display: 'flex', alignItems: 'center', gap: 8, background: PQ.ink, color: '#fff', fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4 }}>
+            UNDER ₹5K <span style={{ fontSize: 14 }}>×</span>
+          </div>
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 220, left: 20, right: 20, textAlign: 'center' }}>
+        <div style={{ fontFamily: PQ.serif, fontSize: 28, lineHeight: '32px' }}>Nothing matches.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, color: PQ.muted, marginTop: 14, lineHeight: 1.6 }}>
+          Try widening price, removing a filter, or browsing similar designers.
+        </div>
+        <div style={{ marginTop: 30, fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, textDecoration: 'underline' }}>CLEAR ALL FILTERS</div>
+      </div>
+      <div style={{ position: 'absolute', top: 480, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted, marginBottom: 14 }}>YOU MIGHT LIKE</Eyebrow>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 2 }}>
+          <ProductCard designer="JULIUS" title="Asym tee" price="₹22,000"/>
+          <ProductCard designer="11 BBS" title="Cargo trouser" price="₹68,000" kind="full"/>
+          <ProductCard designer="GUIDI" title="Boot" price="₹98,000" kind="shoe"/>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// C5 PDP DEFAULT
+function C5_PDP() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)"/>
+      <div style={{ position: 'absolute', top: 98, bottom: 88, left: 0, right: 0, overflow: 'hidden' }}>
+        <Photo w="100%" ratio={null} h={524} kind="full"/>
+        <div style={{ display: 'flex', gap: 4, padding: '8px 20px 0' }}>
+          {[0,1,2,3,4].map(i => (
+            <div key={i} style={{ width: 56, height: 56, border: '1px solid ' + (i===0 ? PQ.ink : PQ.hairline) }}>
+              <Photo w="100%" h="100%" kind={['three-quarter','full','editorial','flat','detail'][i]} ratio={null}/>
+            </div>
+          ))}
+        </div>
+        <div style={{ padding: '24px 20px 0' }}>
+          <Eyebrow>OUR LEGACY</Eyebrow>
+          <div style={{ fontFamily: PQ.sans, fontSize: 17, marginTop: 8, color: PQ.ink, lineHeight: 1.4 }}>Box-cut washed cotton shirt</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 18, fontWeight: 500, marginTop: 12, letterSpacing: 0.4 }}>₹18,500</div>
+          <div style={{ marginTop: 24 }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginBottom: 12 }}>SIZE</div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {['XS','S','M','L','XL','XXL'].map(s => (
+                <div key={s} style={{ minWidth: 56, height: 44, border: '1px solid ' + (s==='M' ? PQ.ink : PQ.rule), background: s==='M' ? PQ.ink : 'transparent', color: s==='M' ? '#fff' : PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: PQ.sans, fontSize: 12 }}>{s}</div>
+              ))}
+            </div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.2, color: PQ.muted, marginTop: 10, textDecoration: 'underline' }}>SIZE GUIDE</div>
+          </div>
+          {['Description','Details','Care','Returns','Find in store'].map((a,i) => (
+            <div key={a} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '18px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: i===0 ? 28 : 0 }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.2, textTransform: 'uppercase' }}>{a}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 14 }}>+</div>
+            </div>
+          ))}
+          <div style={{ height: 30 }}/>
+        </div>
+      </div>
+      <StickyPrimary icon={<svg width="18" height="16" viewBox="0 0 18 16" fill="none"><path d="M9 14.5L1.5 7.5C-0.5 5.5 0.5 2 3.5 2C5.5 2 6.5 3.5 9 6C11.5 3.5 12.5 2 14.5 2C17.5 2 18.5 5.5 16.5 7.5L9 14.5Z" stroke={PQ.ink} strokeWidth="1.2"/></svg>}>ADD TO BAG</StickyPrimary>
+    </div>
+  );
+}
+
+// C6 PDP SALE variant
+function C6_PDPSale() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)"/>
+      <div style={{ position: 'absolute', top: 98, bottom: 88, left: 0, right: 0, overflow: 'hidden' }}>
+        <Photo w="100%" ratio={null} h={524} kind="three-quarter"/>
+        <div style={{ position: 'absolute', top: 110, left: 20, padding: '4px 8px', background: PQ.sale, color: '#fff', fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>SALE · 35% OFF</div>
+        <div style={{ display: 'flex', gap: 4, padding: '8px 20px 0' }}>
+          {[0,1,2,3,4].map(i => (
+            <div key={i} style={{ width: 56, height: 56, border: '1px solid ' + (i===0 ? PQ.ink : PQ.hairline) }}>
+              <Photo w="100%" h="100%" kind="three-quarter" ratio={null}/>
+            </div>
+          ))}
+        </div>
+        <div style={{ padding: '24px 20px 0' }}>
+          <Eyebrow>ALD</Eyebrow>
+          <div style={{ fontFamily: PQ.sans, fontSize: 17, marginTop: 8, lineHeight: 1.4 }}>Sport polo in cotton piqué</div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'baseline', marginTop: 12 }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 18, fontWeight: 500, color: PQ.sale, letterSpacing: 0.4 }}>₹2,899</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 14, color: PQ.muted, textDecoration: 'line-through', letterSpacing: 0.4 }}>₹4,500</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2, color: PQ.sale }}>35% OFF</div>
+          </div>
+          {/* FitHint strip */}
+          <div style={{ marginTop: 18, padding: '14px 14px', background: PQ.peach, display: 'flex', gap: 12, alignItems: 'center' }}>
+            <div style={{ width: 2, height: 28, background: PQ.ink }}/>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, lineHeight: 1.5, color: PQ.ink }}>
+              <span style={{ letterSpacing: 1.4, fontSize: 9 }}>FIT HINT · </span>
+              Based on your fit profile, <span style={{ textTransform: 'uppercase', letterSpacing: 0.6 }}>M</span> is recommended.
+            </div>
+          </div>
+          <div style={{ marginTop: 22 }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, marginBottom: 12 }}>SIZE</div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {['S','M','L','XL'].map(s => (
+                <div key={s} style={{ minWidth: 56, height: 44, border: '1px solid ' + (s==='M' ? PQ.ink : PQ.rule), background: s==='M' ? PQ.ink : 'transparent', color: s==='M' ? '#fff' : PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: PQ.sans, fontSize: 12 }}>{s}</div>
+              ))}
+            </div>
+          </div>
+          <div style={{ height: 30 }}/>
+        </div>
+      </div>
+      <StickyPrimary icon={<span style={{ fontSize: 14 }}>♡</span>}>ADD TO BAG</StickyPrimary>
+    </div>
+  );
+}
+
+// C7 SIZE GUIDE sheet
+function C7_SizeGuide() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: 'rgba(10,10,10,0.4)' }}>
+      <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, top: 130, background: PQ.paper, borderTop: '1px solid ' + PQ.ink }}>
+        <div style={{ height: 5, width: 40, background: PQ.muted, margin: '12px auto 0' }}/>
+        <div style={{ padding: '20px 20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>SIZE GUIDE</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 14 }}>×</div>
+        </div>
+        <div style={{ padding: '20px 20px 0' }}>
+          <div style={{ display: 'flex', height: 36, border: '1px solid ' + PQ.ink, marginBottom: 24 }}>
+            <div style={{ flex: 1, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, letterSpacing: 1.4 }}>BODY</div>
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, letterSpacing: 1.4 }}>GARMENT</div>
+          </div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4, color: PQ.muted, marginBottom: 8 }}>MEASUREMENTS · CM</div>
+          <div style={{ borderTop: '1px solid ' + PQ.ink, borderBottom: '1px solid ' + PQ.hairline }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '60px 1fr 1fr 1fr 1fr', padding: '12px 0', fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2, color: PQ.muted }}>
+              <div>SIZE</div><div>CHEST</div><div>WAIST</div><div>HIP</div><div>LENGTH</div>
+            </div>
+          </div>
+          {[['S','94','78','96','70'],['M','100','84','102','72'],['L','106','90','108','74'],['XL','112','96','114','76']].map((r,i) => (
+            <div key={i} style={{ display: 'grid', gridTemplateColumns: '60px 1fr 1fr 1fr 1fr', padding: '14px 0', fontFamily: PQ.sans, fontSize: 13, borderBottom: '1px solid ' + PQ.hairline, background: r[0]==='M' ? PQ.peach : 'transparent', marginLeft: r[0]==='M' ? -20 : 0, marginRight: r[0]==='M' ? -20 : 0, paddingLeft: r[0]==='M' ? 20 : 0, paddingRight: r[0]==='M' ? 20 : 0 }}>
+              {r.map((c,j) => <div key={j}>{c}</div>)}
+            </div>
+          ))}
+          <div style={{ marginTop: 22, fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, lineHeight: 1.55 }}>
+            Recommended: <span style={{ color: PQ.ink, textTransform: 'uppercase', letterSpacing: 0.4 }}>M</span> based on your size profile (chest 99, waist 82).
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// C8 GALLERY full-screen viewer
+function C8_Gallery() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.ink }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', zIndex: 10,
+        fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: '#fff' }}>
+        <div>CLOSE</div>
+        <div>2 / 6</div>
+        <div>SHARE</div>
+      </div>
+      <div style={{ position: 'absolute', top: 110, bottom: 110, left: 0, right: 0 }}>
+        <Photo w="100%" h="100%" kind="full" ratio={null} dark/>
+      </div>
+      <div style={{ position: 'absolute', bottom: 30, left: 20, right: 20, display: 'flex', gap: 6, justifyContent: 'center' }}>
+        {[0,1,2,3,4,5].map(i => (
+          <div key={i} style={{ width: 38, height: 50, border: '1px solid ' + (i===1 ? '#fff' : 'rgba(255,255,255,0.3)') }}>
+            <Photo w="100%" h="100%" kind={['three-quarter','full','editorial','flat','detail','three-quarter'][i]} ratio={null} dark/>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// C9 REVIEWS list
+function C9_Reviews() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>OUR LEGACY · BOX-CUT SHIRT</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 28, marginTop: 12 }}>Reviews</div>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 14, marginTop: 12 }}>
+          <div style={{ fontFamily: PQ.serif, fontSize: 36 }}>4.6</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, letterSpacing: 1.2 }}>★★★★★ · 124 REVIEWS</div>
+        </div>
+        <div style={{ display: 'flex', height: 36, border: '1px solid ' + PQ.ink, marginTop: 22 }}>
+          {['ALL','POSITIVE','NEUTRAL','NEGATIVE'].map((t,i) => (
+            <div key={t} style={{ flex: 1, background: i===0 ? PQ.ink : 'transparent', color: i===0 ? '#fff' : PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, letterSpacing: 1.2, borderLeft: i>0 ? '1px solid ' + PQ.ink : 'none' }}>{t}</div>
+          ))}
+        </div>
+        <div style={{ marginTop: 8 }}>
+          {[
+            ['Aman R', '★★★★★', 'Fits true to size on M. Cotton softens nicely after one wash.'],
+            ['Karthik P', '★★★★', 'Boxy as advertised. I sized down for a closer fit.'],
+            ['Rohan M', '★★★★★', 'Worth the price. Lemaire and Our Legacy are my staples now.'],
+          ].map(([n,r,t], i) => (
+            <div key={i} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '20px 0' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 0.4 }}>{n}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 10, color: PQ.ink }}>{r}</div>
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 8, lineHeight: 1.55 }}>{t}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 10, color: PQ.muted, letterSpacing: 1.2, marginTop: 10 }}>SIZE M · TRUE TO SIZE · 12 APR</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+Object.assign(window, { C1_ShopRoot, C2_PLP, C3_PLPFiltered, C4_PLPEmpty, C5_PDP, C6_PDPSale, C7_SizeGuide, C8_Gallery, C9_Reviews });
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== flow-de-search-wishlist.jsx ===== */
+// flow-de-search-wishlist.jsx — D1-D3 Search, E1-E3 Wishlist
+
+// D1 SEARCH EMPTY
+function D1_SearchEmpty() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, padding: '8px 20px', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, height: 36 }}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="5.5" stroke={PQ.ink} strokeWidth="1.2"/><path d="M11 11l4 4" stroke={PQ.ink} strokeWidth="1.2"/></svg>
+          <div style={{ flex: 1, fontFamily: PQ.sans, fontSize: 14, color: PQ.muted }}>Search Piqlo<span style={{ display: 'inline-block', width: 1.5, height: 16, background: PQ.ink, marginLeft: 4, verticalAlign: 'middle' }}/></div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>CANCEL</div>
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 78, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted, marginTop: 14 }}>RECENT</Eyebrow>
+        <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+          {['Lemaire','Box trouser','Cotton shirt','Tabi'].map(t => <Chip key={t}>{t}  ×</Chip>)}
+        </div>
+        <Eyebrow style={{ color: PQ.muted, marginTop: 32 }}>TRENDING</Eyebrow>
+        <div style={{ display: 'flex', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+          {['ALD','OFF-WHITE','RICK OWENS','SUPREME','MARGIELA','LEMAIRE','OUR LEGACY','JIL SANDER'].map(t => <Chip key={t}>{t}</Chip>)}
+        </div>
+        <Eyebrow style={{ color: PQ.muted, marginTop: 32 }}>POPULAR BRANDS</Eyebrow>
+        <div style={{ display: 'flex', gap: 16, marginTop: 16, overflow: 'hidden' }}>
+          {['ALD','LEMAIRE','OUR L','MARGIELA','RICK','JIL'].map(b => <BrandCircle key={b} size={56} label={b}/>)}
+        </div>
+      </div>
+      <TabBar/>
+    </div>
+  );
+}
+
+// D2 SEARCH RESULTS
+function D2_SearchResults() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, padding: '8px 20px', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, height: 36 }}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="5.5" stroke={PQ.ink} strokeWidth="1.2"/><path d="M11 11l4 4" stroke={PQ.ink} strokeWidth="1.2"/></svg>
+          <div style={{ flex: 1, fontFamily: PQ.sans, fontSize: 14 }}>Lemaire</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>CANCEL</div>
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 110, left: 0, right: 0, bottom: 90, overflow: 'hidden' }}>
+        <div style={{ padding: '14px 20px', display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid ' + PQ.hairline }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>87 RESULTS · LEMAIRE</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: PQ.muted }}>VIEW BRAND</div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 2 }}>
+          {[
+            ['LEMAIRE','Twisted trouser','₹32,400','full'],
+            ['LEMAIRE','Boxy tee','₹6,200','three-quarter'],
+            ['LEMAIRE','Belted parka','₹64,000','editorial'],
+            ['LEMAIRE','Wool scarf','₹12,800','flat'],
+            ['LEMAIRE','Soft jacket','₹54,000','three-quarter'],
+            ['LEMAIRE','Cropped pant','₹28,000','full'],
+            ['LEMAIRE','Knit polo','₹22,000','three-quarter'],
+            ['LEMAIRE','Wide trouser','₹34,000','full'],
+            ['LEMAIRE','Linen shirt','₹26,500','three-quarter'],
+          ].map(([d,t,p,k], i) => <ProductCard key={i} designer={d} title={t} price={p} kind={k}/>)}
+        </div>
+      </div>
+      <StickyDualBlack/>
+    </div>
+  );
+}
+
+// D3 SEARCH NO RESULTS
+function D3_SearchNoResults() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, padding: '8px 20px', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, height: 36 }}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="5.5" stroke={PQ.ink} strokeWidth="1.2"/><path d="M11 11l4 4" stroke={PQ.ink} strokeWidth="1.2"/></svg>
+          <div style={{ flex: 1, fontFamily: PQ.sans, fontSize: 14 }}>velvet sherwani</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>CANCEL</div>
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 200, left: 20, right: 20, textAlign: 'center' }}>
+        <div style={{ fontFamily: PQ.serif, fontSize: 28, lineHeight: '32px' }}>No matches.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, color: PQ.muted, marginTop: 14, lineHeight: 1.6 }}>
+          We don't carry that yet. Try a related term, or browse occasionwear.
+        </div>
+      </div>
+      <div style={{ position: 'absolute', top: 380, left: 20, right: 20 }}>
+        <Eyebrow style={{ color: PQ.muted, marginBottom: 14 }}>TRY INSTEAD</Eyebrow>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {['Wedding','Occasionwear','Tailoring','Indian craft'].map(c => <Chip key={c}>{c}</Chip>)}
+        </div>
+      </div>
+      <TabBar/>
+    </div>
+  );
+}
+
+// E1 WISHLIST grid
+function E1_Wishlist() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>EDIT</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>WISHLIST</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>FILTER</div>
+      </div>
+      <div style={{ position: 'absolute', top: 98, left: 0, right: 0, bottom: 78, overflow: 'hidden', padding: '14px 20px 0' }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: PQ.muted, marginBottom: 14 }}>14 ITEMS · 3 ON SALE</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
+          {[
+            ['LEMAIRE','Belted parka','₹64,000','full'],
+            ['OUR LEGACY','Box-cut shirt','₹18,500','three-quarter'],
+            ['ALD','Sport polo','₹2,899','three-quarter','₹4,500'],
+            ['MARGIELA','Tabi sneaker','₹78,000','shoe'],
+            ['JIL SANDER','Wool coat','₹98,000','full'],
+            ['RICK OWENS','Leather cargo','₹1,24,000','three-quarter'],
+          ].map(([d,t,p,k,strike], i) => <ProductCard key={i} designer={d} title={t} price={p} sale={strike ? p : undefined} strike={strike} kind={k}/>)}
+        </div>
+        <div style={{ height: 20 }}/>
+      </div>
+      <TabBar active="WISHLIST"/>
+    </div>
+  );
+}
+
+// E2 WISHLIST EMPTY
+function E2_WishlistEmpty() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>WISHLIST</div>
+      </div>
+      <div style={{ position: 'absolute', top: 240, left: 20, right: 20, textAlign: 'center' }}>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, lineHeight: '36px' }}>Save what you love.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, color: PQ.muted, marginTop: 14, lineHeight: 1.6 }}>
+          Tap the heart on any product to save it here. We'll let you know about restocks and price drops.
+        </div>
+        <div style={{ marginTop: 30, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>BROWSE NEW ARRIVALS</div>
+      </div>
+      <TabBar active="WISHLIST"/>
+    </div>
+  );
+}
+
+// E3 WISHLIST FILTERS sheet
+function E3_WishlistFilters() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: 'rgba(10,10,10,0.4)' }}>
+      <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, top: 130, background: PQ.paper, borderTop: '1px solid ' + PQ.ink }}>
+        <div style={{ height: 5, width: 40, background: PQ.muted, margin: '12px auto 0' }}/>
+        <div style={{ padding: '20px 20px 0', display: 'flex', justifyContent: 'space-between' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>FILTER WISHLIST</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: PQ.muted }}>RESET</div>
+        </div>
+        <div style={{ padding: '24px 20px 0' }}>
+          <Eyebrow style={{ color: PQ.muted }}>STATUS</Eyebrow>
+          <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+            <Chip active>ALL</Chip><Chip>ON SALE</Chip><Chip>BACK IN STOCK</Chip><Chip>IN MY SIZE</Chip>
+          </div>
+          <Eyebrow style={{ color: PQ.muted, marginTop: 28 }}>CATEGORY</Eyebrow>
+          <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+            {['Outerwear','Shirts','Trousers','Tees','Knits','Shoes','Bags'].map(c => <Chip key={c}>{c}</Chip>)}
+          </div>
+          <Eyebrow style={{ color: PQ.muted, marginTop: 28 }}>SORT BY</Eyebrow>
+          <div style={{ marginTop: 8 }}>
+            {['Date added — newest','Price — low to high','Price — high to low','On sale first'].map((s,i) => (
+              <div key={s} style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '14px 0', display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ fontFamily: PQ.sans, fontSize: 13 }}>{s}</div>
+                {i===0 && <div style={{ width: 14, height: 14, border: '1px solid ' + PQ.ink, background: PQ.ink }}/>}
+                {i!==0 && <div style={{ width: 14, height: 14, border: '1px solid ' + PQ.rule }}/>}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>SHOW 14 ITEMS</div>
+      </div>
+    </div>
+  );
+}
+
+Object.assign(window, { D1_SearchEmpty, D2_SearchResults, D3_SearchNoResults, E1_Wishlist, E2_WishlistEmpty, E3_WishlistFilters });
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== flow-f-bag-checkout.jsx ===== */
+// flow-f-bag-checkout.jsx — F1-F8 Bag + Checkout
+
+// F1 BAG with items + free-ship progress
+function F1_Bag() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>EDIT</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>BAG</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>3 ITEMS</div>
+      </div>
+      <div style={{ position: 'absolute', top: 98, left: 0, right: 0, bottom: 88, overflow: 'hidden' }}>
+        {/* free shipping progress */}
+        <div style={{ padding: '14px 20px', borderBottom: '1px solid ' + PQ.hairline }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 0.4 }}>Spend ₹500 more for free delivery</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.2, color: PQ.muted }}>83%</div>
+          </div>
+          <div style={{ height: 3, background: PQ.hairline, marginTop: 10, position: 'relative' }}>
+            <div style={{ width: '83%', height: '100%', background: PQ.green }}/>
+          </div>
+        </div>
+        {/* items */}
+        {[
+          ['OUR LEGACY','Box-cut washed cotton shirt','M','₹18,500','three-quarter'],
+          ['ALD','Sport polo in cotton piqué','M','₹2,899','three-quarter','₹4,500'],
+          ['LEMAIRE','Twisted cotton trouser','32','₹32,400','full'],
+        ].map(([d,t,sz,p,k,strike], i) => (
+          <div key={i} style={{ display: 'flex', gap: 14, padding: '20px', borderBottom: '1px solid ' + PQ.hairline }}>
+            <div style={{ width: 84, flexShrink: 0 }}>
+              <Photo w="100%" ratio="3/4" kind={k}/>
+            </div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.2 }}>{d}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>{t}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.2, color: PQ.muted, marginTop: 8 }}>SIZE {sz} · QTY 1</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2, color: PQ.muted, marginTop: 14, textDecoration: 'underline' }}>REMOVE</div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              {strike ? (
+                <>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 13, color: PQ.sale, letterSpacing: 0.4 }}>{p}</div>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 10, color: PQ.muted, textDecoration: 'line-through', marginTop: 2 }}>{strike}</div>
+                </>
+              ) : (
+                <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 0.4 }}>{p}</div>
+              )}
+            </div>
+          </div>
+        ))}
+        {/* promo + hypecoins */}
+        <div style={{ padding: '20px', borderBottom: '1px solid ' + PQ.hairline, display: 'flex', justifyContent: 'space-between' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2 }}>PROMO CODE</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2, color: PQ.muted }}>ADD →</div>
+        </div>
+        <div style={{ padding: '20px', borderBottom: '1px solid ' + PQ.hairline, display: 'flex', justifyContent: 'space-between' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2 }}>HYPECOINS · 240 AVAILABLE</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2, color: PQ.muted }}>APPLY</div>
+        </div>
+        {/* summary */}
+        <div style={{ padding: '20px' }}>
+          <Eyebrow style={{ color: PQ.muted }}>ORDER SUMMARY</Eyebrow>
+          <div style={{ marginTop: 14 }}>
+            {[
+              ['Subtotal','₹53,799'],
+              ['Atelier Silver discount','− ₹2,690'],
+              ['Delivery','FREE'],
+              ['GST · incl.','₹8,124'],
+            ].map(([k,v], i) => (
+              <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', fontFamily: PQ.sans, fontSize: 13 }}>
+                <div>{k}</div><div style={{ color: v === 'FREE' ? PQ.green : PQ.ink, letterSpacing: 0.4 }}>{v}</div>
+              </div>
+            ))}
+            <div style={{ borderTop: '1px solid ' + PQ.hairline, marginTop: 8, paddingTop: 14, display: 'flex', justifyContent: 'space-between' }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>TOTAL</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 18, fontWeight: 500, letterSpacing: 0.4 }}>₹51,109</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <StickyBar>
+        <div style={{ display: 'flex', height: 56, background: PQ.ink, color: '#fff', alignItems: 'center', justifyContent: 'center', gap: 10, fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.6 }}>
+          <svg width="12" height="14" viewBox="0 0 12 14" fill="none"><rect x="1" y="6" width="10" height="7" stroke="#fff" strokeWidth="1.2"/><path d="M3 6V3.5C3 1.5 4 0.5 6 0.5C8 0.5 9 1.5 9 3.5V6" stroke="#fff" strokeWidth="1.2"/></svg>
+          SECURE CHECKOUT
+        </div>
+      </StickyBar>
+    </div>
+  );
+}
+
+// F2 EMPTY BAG
+function F2_BagEmpty() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>BAG</div>
+      </div>
+      <div style={{ position: 'absolute', top: 240, left: 20, right: 20, textAlign: 'center' }}>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, lineHeight: '36px' }}>Your bag is empty.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, color: PQ.muted, marginTop: 14, lineHeight: 1.6 }}>
+          Once you find pieces you love, they'll show up here.
+        </div>
+        <div style={{ marginTop: 30, display: 'flex', gap: 8, height: 56 }}>
+          <div style={{ flex: 1, border: '1px solid ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>WISHLIST</div>
+          <div style={{ flex: 1, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>SHOP NEW</div>
+        </div>
+      </div>
+      <TabBar active="BAG"/>
+    </div>
+  );
+}
+
+// F3 CHECKOUT single page
+function F3_Checkout() {
+  const Section = ({ n, title, status, children }) => (
+    <div style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '20px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>{n} · {title}</div>
+        {status && <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.2, color: PQ.muted }}>{status}</div>}
+      </div>
+      <div style={{ marginTop: 14 }}>{children}</div>
+    </div>
+  );
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>BACK</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>CHECKOUT</div>
+        <div style={{ width: 30 }}/>
+      </div>
+      <div style={{ position: 'absolute', top: 98, bottom: 88, left: 0, right: 0, overflow: 'hidden' }}>
+        <Section n="01" title="DELIVER TO" status="EDIT">
+          <div style={{ fontFamily: PQ.sans, fontSize: 13, lineHeight: 1.55 }}>Arjun Mehra</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, lineHeight: 1.55, marginTop: 4 }}>
+            14B Bandra Reclamation, Mumbai 400050<br/>+91 98765 43210
+          </div>
+        </Section>
+        <Section n="02" title="DELIVERY" status="CHANGE">
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: PQ.sans, fontSize: 13 }}>
+            <div>
+              <div>Standard · 3–5 business days</div>
+              <div style={{ fontSize: 11, color: PQ.muted, marginTop: 4 }}>Delivered by Sat, 02 May</div>
+            </div>
+            <div style={{ color: PQ.green, letterSpacing: 0.4 }}>FREE</div>
+          </div>
+        </Section>
+        <Section n="03" title="PAYMENT" status="CHANGE">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+            <div style={{ width: 40, height: 28, border: '1px solid ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4 }}>UPI</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 13 }}>arjun@okhdfc</div>
+          </div>
+        </Section>
+        <Section n="04" title="REVIEW">
+          <div style={{ display: 'flex', gap: 8 }}>
+            {[0,1,2].map(i => (
+              <div key={i} style={{ width: 64 }}>
+                <Photo w="100%" ratio="3/4" kind={['three-quarter','full','editorial'][i]}/>
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 16 }}>
+            {[
+              ['Subtotal','₹53,799'],
+              ['Atelier Silver discount','− ₹2,690'],
+              ['Delivery','FREE'],
+              ['GST · incl.','₹8,124'],
+            ].map(([k,v], i) => (
+              <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontFamily: PQ.sans, fontSize: 12 }}>
+                <div>{k}</div><div style={{ color: v === 'FREE' ? PQ.green : PQ.ink }}>{v}</div>
+              </div>
+            ))}
+            <div style={{ borderTop: '1px solid ' + PQ.hairline, marginTop: 6, paddingTop: 12, display: 'flex', justifyContent: 'space-between' }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>TOTAL</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 16, fontWeight: 500, letterSpacing: 0.4 }}>₹51,109</div>
+            </div>
+          </div>
+        </Section>
+      </div>
+      <StickyBar>
+        <div style={{ height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 20px', fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.6 }}>
+          <div>PLACE ORDER</div><div>₹51,109</div>
+        </div>
+      </StickyBar>
+    </div>
+  );
+}
+
+// F4 ADDRESS PICKER sheet
+function F4_AddressPicker() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: 'rgba(10,10,10,0.4)' }}>
+      <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, top: 130, background: PQ.paper, borderTop: '1px solid ' + PQ.ink }}>
+        <div style={{ height: 5, width: 40, background: PQ.muted, margin: '12px auto 0' }}/>
+        <div style={{ padding: '20px 20px 0', display: 'flex', justifyContent: 'space-between' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>SELECT ADDRESS</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 14 }}>×</div>
+        </div>
+        <div style={{ padding: '20px' }}>
+          {[
+            ['HOME', 'Arjun Mehra', '14B Bandra Reclamation, Mumbai 400050', true],
+            ['OFFICE', 'Arjun Mehra', '4F Lower Parel, Mumbai 400013', false],
+            ['PARENTS', 'Mehra Residence', '11 Civil Lines, Pune 411001', false],
+          ].map(([tag, name, addr, sel], i) => (
+            <div key={i} style={{ border: '1px solid ' + (sel ? PQ.ink : PQ.rule), padding: 16, marginBottom: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>{tag}</div>
+                {sel && <div style={{ width: 14, height: 14, background: PQ.ink }}/>}
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 10 }}>{name}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 4 }}>{addr}</div>
+            </div>
+          ))}
+          <div style={{ height: 56, border: '1px dashed ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', marginTop: 6, fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>+ ADD NEW ADDRESS</div>
+        </div>
+        <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>USE THIS ADDRESS</div>
+      </div>
+    </div>
+  );
+}
+
+// F5 ADDRESS EDIT
+function F5_AddressEdit() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="CANCEL" right="SAVE"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>EDIT ADDRESS · HOME</Eyebrow>
+        <div style={{ marginTop: 10 }}>
+          <Field label="FULL NAME" value="Arjun Mehra"/>
+          <Field label="PHONE" value="+91 98765 43210"/>
+          <Field label="ADDRESS LINE 1" value="14B Bandra Reclamation"/>
+          <Field label="ADDRESS LINE 2" value="Off Carter Road"/>
+          <div style={{ display: 'flex', gap: 14 }}>
+            <div style={{ flex: 1 }}><Field label="CITY" value="Mumbai"/></div>
+            <div style={{ width: 120 }}><Field label="PINCODE" value="400050"/></div>
+          </div>
+          <Field label="STATE" value="Maharashtra"/>
+          <Field label="LABEL" value="Home" focus/>
+        </div>
+        <div style={{ marginTop: 20, display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ width: 14, height: 14, background: PQ.ink }}/>
+          <div style={{ fontFamily: PQ.sans, fontSize: 12 }}>Set as default address</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// F6 PAYMENT METHOD sheet
+function F6_PaymentSheet() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: 'rgba(10,10,10,0.4)' }}>
+      <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, top: 200, background: PQ.paper, borderTop: '1px solid ' + PQ.ink }}>
+        <div style={{ height: 5, width: 40, background: PQ.muted, margin: '12px auto 0' }}/>
+        <div style={{ padding: '20px 20px 0' }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>PAYMENT METHOD</div>
+        </div>
+        <div style={{ marginTop: 14 }}>
+          {[
+            ['UPI', 'arjun@okhdfc · GPay, PhonePe, Paytm', true],
+            ['CARDS', 'HDFC Visa **** 4821', false],
+            ['NET BANKING', 'HDFC, ICICI, Axis, SBI…', false],
+            ['CASH ON DELIVERY', '₹50 handling · subject to availability', false],
+            ['HYPECOINS', '240 available · ₹240 off', false],
+          ].map(([k,v,sel], i) => (
+            <div key={i} style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '18px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.4 }}>{k}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 4 }}>{v}</div>
+              </div>
+              <div style={{ width: 16, height: 16, border: '1px solid ' + PQ.ink, background: sel ? PQ.ink : 'transparent' }}/>
+            </div>
+          ))}
+        </div>
+        <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>CONTINUE WITH UPI</div>
+      </div>
+    </div>
+  );
+}
+
+// F7 RAZORPAY HANDOFF loading
+function F7_PaymentLoading() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', borderBottom: '1px solid ' + PQ.hairline }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4 }}>SECURED BY RAZORPAY</div>
+      </div>
+      <div style={{ position: 'absolute', top: 280, left: 20, right: 20, textAlign: 'center' }}>
+        <div style={{ width: 64, height: 64, border: '1.5px solid ' + PQ.ink, borderTopColor: 'transparent', borderRadius: 999, margin: '0 auto', animation: 'spin 1s linear infinite' }}/>
+        <div style={{ fontFamily: PQ.serif, fontSize: 24, marginTop: 30 }}>Connecting to your bank.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 12, lineHeight: 1.6 }}>
+          Don't close this screen. We're handing off to your UPI app.
+        </div>
+        <div style={{ marginTop: 36, fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: PQ.muted }}>
+          ORDER ID · PQ240426A14
+        </div>
+      </div>
+      <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+    </div>
+  );
+}
+
+// F8 ORDER COMPLETE
+function F8_OrderComplete() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 180, left: 0, right: 0, display: 'flex', justifyContent: 'center' }}>
+        <svg width="80" height="80" viewBox="0 0 80 80" fill="none">
+          <circle cx="40" cy="40" r="38" stroke={PQ.green} strokeWidth="1.5"/>
+          <path d="M22 40l13 13 23-26" stroke={PQ.green} strokeWidth="1.8" strokeLinecap="square"/>
+        </svg>
+      </div>
+      <div style={{ position: 'absolute', top: 296, left: 20, right: 20, textAlign: 'center' }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 2, color: PQ.green }}>ORDER PLACED</div>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, lineHeight: '36px', marginTop: 18 }}>Thank you, Arjun.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, color: PQ.ink, marginTop: 14, lineHeight: 1.6 }}>
+          A confirmation has been sent to arjun@gmail.com.<br/>Expected delivery: Sat, 02 May.
+        </div>
+        <div style={{ marginTop: 28, fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.4, color: PQ.muted }}>
+          ORDER · PQ240426A14
+        </div>
+      </div>
+      <div style={{ position: 'absolute', bottom: 50, left: 20, right: 20, height: 56, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>VIEW ORDER DETAILS</div>
+    </div>
+  );
+}
+
+Object.assign(window, { F1_Bag, F2_BagEmpty, F3_Checkout, F4_AddressPicker, F5_AddressEdit, F6_PaymentSheet, F7_PaymentLoading, F8_OrderComplete });
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== flow-g-account.jsx ===== */
+// flow-g-account.jsx — G1-G10 Account
+
+// G1 ACCOUNT HOME
+function G1_Account() {
+  const rows = [
+    ['ORDERS', '4 active'],
+    ['ADDRESSES', '3 saved'],
+    ['PAYMENT METHODS', '2 saved'],
+    ['ATELIER TIER', 'SILVER'],
+    ['SIZE PROFILE', 'M · 32 · 9'],
+    ['STYLE DNA', 'QUIET TAILOR'],
+    ['SETTINGS', null],
+    ['SUPPORT', null],
+    ['LOGOUT', null],
+  ];
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <div style={{ position: 'absolute', top: 54, left: 0, right: 0, height: 44, padding: '0 20px',
+        display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <div style={{ fontFamily: PQ.sans, fontSize: 13, letterSpacing: 3, fontWeight: 500 }}>PROFILE</div>
+      </div>
+      <div style={{ position: 'absolute', top: 98, left: 0, right: 0, bottom: 78, overflow: 'hidden' }}>
+        {/* user card */}
+        <div style={{ padding: '24px 20px', borderBottom: '1px solid ' + PQ.hairline }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+            <div>
+              <div style={{ fontFamily: PQ.serif, fontSize: 28 }}>Arjun Mehra</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 6 }}>arjun@gmail.com · MEMBER SINCE APR 2026</div>
+            </div>
+            <TierPill tier="SILVER"/>
+          </div>
+          {/* tier progress */}
+          <div style={{ marginTop: 22 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.2 }}>
+              <span>SILVER</span><span style={{ color: PQ.muted }}>SPEND ₹48,891 MORE FOR GOLD</span>
+            </div>
+            <div style={{ height: 3, background: PQ.hairline, marginTop: 10 }}>
+              <div style={{ width: '34%', height: '100%', background: PQ.ink }}/>
+            </div>
+          </div>
+        </div>
+        {rows.map(([k, v]) => (
+          <div key={k} style={{ padding: '20px', borderBottom: '1px solid ' + PQ.hairline, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.4, color: k === 'LOGOUT' ? PQ.sale : PQ.ink }}>{k}</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2, color: PQ.muted }}>{v} {k !== 'LOGOUT' && '→'}</div>
+          </div>
+        ))}
+      </div>
+      <TabBar active="PROFILE"/>
+    </div>
+  );
+}
+
+// G2 ORDERS LIST
+function G2_Orders() {
+  const orders = [
+    ['PQ240426A14','3 items','PLACED','26 Apr · ₹51,109','three-quarter'],
+    ['PQ240412B07','1 item','SHIPPED','12 Apr · ₹18,500','full'],
+    ['PQ240328C22','2 items','DELIVERED','28 Mar · ₹34,400','editorial'],
+    ['PQ240301D11','4 items','DELIVERED','01 Mar · ₹76,200','three-quarter'],
+  ];
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>ACCOUNT · ORDERS</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 12 }}>Your orders.</div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 22 }}>
+          <Chip active>ALL</Chip><Chip>ACTIVE</Chip><Chip>RETURNS</Chip>
+        </div>
+        <div style={{ marginTop: 18 }}>
+          {orders.map(([id, count, status, sub, k], i) => (
+            <div key={id} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '20px 0', display: 'flex', gap: 14 }}>
+              <div style={{ width: 64, flexShrink: 0 }}>
+                <Photo w="100%" ratio="3/4" kind={k}/>
+              </div>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, color: PQ.muted }}>ORDER · {id}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 6 }}>{count}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 6 }}>{sub}</div>
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, color: status === 'DELIVERED' ? PQ.green : PQ.ink, alignSelf: 'flex-start' }}>● {status}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// G3 ORDER DETAIL with tracker
+function G3_OrderDetail() {
+  const stages = ['Confirmed', 'Packed', 'Shipped', 'Delivered'];
+  const current = 2;
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="HELP"/>
+      <div style={{ position: 'absolute', top: 110, left: 0, right: 0, bottom: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '0 20px' }}>
+          <Eyebrow style={{ color: PQ.muted }}>ORDER · PQ240426A14</Eyebrow>
+          <div style={{ fontFamily: PQ.serif, fontSize: 26, marginTop: 12 }}>On its way.</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 6 }}>Expected Sat, 02 May · BlueDart 887234112</div>
+        </div>
+        {/* tracker */}
+        <div style={{ padding: '28px 20px 0' }}>
+          <div style={{ position: 'relative', height: 80 }}>
+            <div style={{ position: 'absolute', top: 8, left: 6, right: 6, height: 1, background: PQ.hairline }}/>
+            <div style={{ position: 'absolute', top: 8, left: 6, width: 'calc(66% - 12px)', height: 1, background: PQ.ink }}/>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              {stages.map((s, i) => (
+                <div key={s} style={{ width: 70, textAlign: 'center' }}>
+                  <div style={{ width: 13, height: 13, borderRadius: 999, border: '1.5px solid ' + (i <= current ? PQ.ink : PQ.rule), background: i <= current ? PQ.ink : PQ.paper, margin: '0 auto' }}/>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.2, marginTop: 14, color: i <= current ? PQ.ink : PQ.muted }}>{s.toUpperCase()}</div>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 9, color: PQ.muted, marginTop: 4 }}>{['26 Apr','27 Apr','28 Apr','—'][i]}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+        <div style={{ padding: '24px 20px 0' }}>
+          <Eyebrow style={{ color: PQ.muted }}>ITEMS · 3</Eyebrow>
+          {[
+            ['OUR LEGACY','Box-cut shirt','M','₹18,500','three-quarter'],
+            ['ALD','Sport polo','M','₹2,899','three-quarter'],
+            ['LEMAIRE','Twisted trouser','32','₹32,400','full'],
+          ].map(([d,t,sz,p,k], i) => (
+            <div key={i} style={{ display: 'flex', gap: 14, padding: '16px 0', borderBottom: '1px solid ' + PQ.hairline }}>
+              <div style={{ width: 56 }}>
+                <Photo w="100%" ratio="3/4" kind={k}/>
+              </div>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.2 }}>{d}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 12, marginTop: 4 }}>{t}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 10, color: PQ.muted, marginTop: 6 }}>SIZE {sz}</div>
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 12, letterSpacing: 0.4 }}>{p}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// G4 ADDRESSES
+function G4_Addresses() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="ADD"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>ACCOUNT · ADDRESSES</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 12 }}>Your addresses.</div>
+        <div style={{ marginTop: 24 }}>
+          {[
+            ['HOME', 'DEFAULT', 'Arjun Mehra', '14B Bandra Reclamation, Mumbai 400050'],
+            ['OFFICE', null, 'Arjun Mehra', '4F Lower Parel, Mumbai 400013'],
+            ['PARENTS', null, 'Mehra Residence', '11 Civil Lines, Pune 411001'],
+          ].map(([tag, def, name, addr], i) => (
+            <div key={i} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '20px 0' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', gap: 10 }}>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>{tag}</div>
+                  {def && <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, padding: '2px 6px', border: '1px solid ' + PQ.ink }}>{def}</div>}
+                </div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 1.2, color: PQ.muted }}>EDIT</div>
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 12 }}>{name}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 4 }}>{addr}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// G5 PAYMENT METHODS
+function G5_PaymentMethods() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="ADD"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>ACCOUNT · PAYMENT</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 12 }}>Saved methods.</div>
+        <div style={{ marginTop: 24 }}>
+          {[
+            ['UPI', 'arjun@okhdfc', 'DEFAULT'],
+            ['CARDS', 'HDFC Visa **** 4821 · exp 09/28', null],
+            ['CARDS', 'AmEx **** 0021 · exp 02/27', null],
+          ].map(([k, v, def], i) => (
+            <div key={i} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '20px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+              <div>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>{k}</div>
+                  {def && <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, padding: '2px 6px', border: '1px solid ' + PQ.ink }}>{def}</div>}
+                </div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 10 }}>{v}</div>
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, letterSpacing: 1.2 }}>EDIT</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// G6 ATELIER TIER full screen
+function G6_AtelierTier() {
+  const tiers = [
+    { name: 'SILVER', spend: '₹0 — ₹50,000', perks: ['5% off everything', 'Free standard delivery', 'Early access · 24h'], cur: true },
+    { name: 'GOLD', spend: '₹50,000 — ₹2,00,000', perks: ['10% off everything', 'Free express delivery', 'Early access · 72h', 'Free returns'] },
+    { name: 'ATELIER', spend: '₹2,00,000+', perks: ['15% off everything', 'Private sale access', 'Personal stylist', 'Atelier-only drops', 'Concierge support'] },
+  ];
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>MEMBERSHIP</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 12, lineHeight: '34px' }}>Atelier tiers.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 8, lineHeight: 1.55 }}>Spend across 12 months. Refreshes every April.</div>
+        <div style={{ marginTop: 22 }}>
+          {tiers.map((t, i) => (
+            <div key={t.name} style={{ border: '1px solid ' + (t.cur ? PQ.ink : PQ.rule), padding: 18, marginBottom: 10, position: 'relative', background: t.name === 'ATELIER' ? PQ.ink : 'transparent', color: t.name === 'ATELIER' ? '#fff' : PQ.ink }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                <div>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 11, letterSpacing: 2 }}>{t.name}</div>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 10, color: t.name === 'ATELIER' ? 'rgba(255,255,255,0.6)' : PQ.muted, letterSpacing: 1.2, marginTop: 4 }}>{t.spend}</div>
+                </div>
+                {t.cur && <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, padding: '3px 6px', border: '1px solid ' + PQ.ink }}>YOUR TIER</div>}
+              </div>
+              <div style={{ marginTop: 14 }}>
+                {t.perks.map(p => (
+                  <div key={p} style={{ fontFamily: PQ.sans, fontSize: 12, padding: '4px 0', display: 'flex', gap: 10 }}>
+                    <span style={{ color: t.name === 'ATELIER' ? '#fff' : PQ.ink }}>·</span>{p}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// G7 SIZE PROFILE EDIT
+function G7_SizeProfile() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="SAVE"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>ACCOUNT</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 30, marginTop: 12 }}>Size profile.</div>
+        <div style={{ marginTop: 28 }}>
+          <Eyebrow style={{ color: PQ.muted }}>BODY TYPE</Eyebrow>
+          <div style={{ display: 'flex', gap: 6, marginTop: 12 }}>
+            {['FLAT','AVERAGE','ROUND'].map((s,i) => (
+              <div key={s} style={{ flex: 1, height: 44, border: '1px solid ' + (i===1 ? PQ.ink : PQ.rule), background: i===1 ? PQ.ink : 'transparent', color: i===1 ? '#fff' : PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, letterSpacing: 1.4 }}>{s}</div>
+            ))}
+          </div>
+        </div>
+        {[
+          ['TOP', ['XS','S','M','L','XL','XXL'], 'M'],
+          ['BOTTOM (WAIST IN)', ['28','30','32','34','36','38'], '32'],
+          ['SHOE (UK)', ['7','8','9','10','11','12'], '9'],
+        ].map(([label, sizes, sel], i) => (
+          <div key={label} style={{ marginTop: 24 }}>
+            <Eyebrow style={{ color: PQ.muted }}>{label}</Eyebrow>
+            <div style={{ display: 'flex', gap: 6, marginTop: 12, flexWrap: 'wrap' }}>
+              {sizes.map(s => (
+                <div key={s} style={{ minWidth: 44, height: 44, padding: '0 10px', border: '1px solid ' + (s === sel ? PQ.ink : PQ.rule), background: s === sel ? PQ.ink : 'transparent', color: s === sel ? '#fff' : PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12 }}>{s}</div>
+              ))}
+            </div>
+          </div>
+        ))}
+        <div style={{ marginTop: 30, fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, letterSpacing: 1.2, textDecoration: 'underline' }}>OPEN SIZE FINDER</div>
+      </div>
+    </div>
+  );
+}
+
+// G8 STYLE DNA EDIT (radar)
+function G8_StyleDNAEdit() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>ACCOUNT</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 30, marginTop: 12 }}>Style DNA.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 8 }}>Updated 26 Apr · 6 questions · 2 min</div>
+        {/* radar — pentagon */}
+        <div style={{ position: 'relative', width: 240, height: 240, margin: '32px auto 0' }}>
+          <svg width="240" height="240" viewBox="0 0 240 240">
+            {[1,2,3,4,5].map(i => (
+              <polygon key={i} points={pentagon(i*22)} stroke={PQ.hairline} fill="none" strokeWidth="0.6"/>
+            ))}
+            {[0,1,2,3,4].map(i => {
+              const a = (i / 5) * Math.PI * 2 - Math.PI / 2;
+              return <line key={i} x1="120" y1="120" x2={120 + Math.cos(a)*110} y2={120 + Math.sin(a)*110} stroke={PQ.hairline} strokeWidth="0.6"/>;
+            })}
+            <polygon points={radarPoints([0.82, 0.74, 0.55, 0.42, 0.21])} fill={PQ.ink} fillOpacity="0.85" stroke={PQ.ink}/>
+          </svg>
+          {['TAILORED','MINIMAL','ARCHIVE','UTILITY','STREET'].map((k,i) => {
+            const a = (i / 5) * Math.PI * 2 - Math.PI / 2;
+            return (
+              <div key={k} style={{ position: 'absolute', top: 120 + Math.sin(a)*128 - 8, left: 120 + Math.cos(a)*128 - 32, width: 64, textAlign: 'center', fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.2 }}>{k}</div>
+            );
+          })}
+        </div>
+        <div style={{ textAlign: 'center', marginTop: 16 }}>
+          <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.6, color: PQ.muted }}>YOU READ AS</div>
+          <div style={{ fontFamily: PQ.serif, fontSize: 24, marginTop: 6 }}>The Quiet Tailor</div>
+        </div>
+        <div style={{ marginTop: 32, height: 56, border: '1px solid ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>RETAKE THE QUIZ</div>
+      </div>
+    </div>
+  );
+}
+
+function pentagon(r) {
+  const pts = [];
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 - Math.PI / 2;
+    pts.push(`${120 + Math.cos(a)*r},${120 + Math.sin(a)*r}`);
+  }
+  return pts.join(' ');
+}
+function radarPoints(values) {
+  const pts = [];
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 - Math.PI / 2;
+    const r = values[i] * 110;
+    pts.push(`${120 + Math.cos(a)*r},${120 + Math.sin(a)*r}`);
+  }
+  return pts.join(' ');
+}
+
+// G9 SETTINGS
+function G9_Settings() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>ACCOUNT</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 30, marginTop: 12 }}>Settings.</div>
+        <div style={{ marginTop: 24 }}>
+          {[
+            ['NOTIFICATIONS', 'On for drops, orders'],
+            ['LANGUAGE', 'English (India)'],
+            ['CURRENCY', 'INR · ₹'],
+            ['THEME', 'System'],
+            ['DOWNLOAD MY DATA', null],
+            ['ABOUT PIQLO', 'v1.4.0'],
+            ['TERMS & PRIVACY', null],
+          ].map(([k, v]) => (
+            <div key={k} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '18px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 12, letterSpacing: 1.4 }}>{k}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, letterSpacing: 1.2 }}>{v} →</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// G10 SUPPORT
+function G10_Support() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right=""/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>ACCOUNT</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 30, marginTop: 12 }}>Support.</div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 22 }}>
+          <div style={{ flex: 1, border: '1px solid ' + PQ.ink, padding: 16 }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>CHAT</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 8 }}>Live · 9–9</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 8 }}>Avg reply &lt; 2 min</div>
+          </div>
+          <div style={{ flex: 1, border: '1px solid ' + PQ.rule, padding: 16 }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.6 }}>EMAIL</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 13, marginTop: 8 }}>care@piqlo.in</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 8 }}>Reply &lt; 24h</div>
+          </div>
+        </div>
+        <div style={{ marginTop: 28 }}>
+          <Eyebrow style={{ color: PQ.muted }}>FREQUENT QUESTIONS</Eyebrow>
+          {[
+            'How do returns work?',
+            'When will my order ship?',
+            'How is the Atelier tier calculated?',
+            'Do you ship internationally?',
+            'How do I edit a placed order?',
+          ].map(q => (
+            <div key={q} style={{ borderTop: '1px solid ' + PQ.hairline, padding: '18px 0', display: 'flex', justifyContent: 'space-between' }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 13 }}>{q}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 14 }}>+</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+Object.assign(window, { G1_Account, G2_Orders, G3_OrderDetail, G4_Addresses, G5_PaymentMethods, G6_AtelierTier, G7_SizeProfile, G8_StyleDNAEdit, G9_Settings, G10_Support });
+
+</script>
+<script type="text/babel" data-presets="env,react">
+/* ===== flow-h-looks.jsx ===== */
+// flow-h-looks.jsx — H1-H3 Look-builder
+
+// H1 LOOKS HOME
+function H1_LooksHome() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="BAG (2)"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 0, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>YOU · LOOKS</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 12, lineHeight: '34px' }}>Your looks.</div>
+        <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 8 }}>4 saved · 2 shared</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 24 }}>
+          <div style={{ aspectRatio: '3/4', border: '1px dashed ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 8 }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 24 }}>+</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 10, letterSpacing: 1.4 }}>NEW LOOK</div>
+          </div>
+          {[
+            ['MONSOON FRIDAY', '₹68,400', 4],
+            ['OFFICE LIGHT', '₹52,200', 3],
+            ['WEEKEND', '₹34,800', 2],
+            ['EVENING', '₹1,18,500', 4],
+          ].map(([n, p, items], i) => (
+            <div key={n}>
+              <div style={{ aspectRatio: '3/4', display: 'grid', gridTemplateColumns: '1fr 1fr', gridTemplateRows: '1fr 1fr', gap: 2, background: PQ.seamless }}>
+                {[0,1,2,3].slice(0, items).map(j => (
+                  <div key={j} style={{ background: PQ.seamless, position: 'relative' }}>
+                    <FigureBlock kind={['three-quarter','full','editorial','flat'][j%4]}/>
+                  </div>
+                ))}
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, marginTop: 8 }}>{n}</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 11, color: PQ.muted, marginTop: 2 }}>{items} items · {p}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// H2 LOOK EDITOR
+function H2_LookEditor() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="CANCEL" right="SAVE"/>
+      <div style={{ position: 'absolute', top: 110, left: 20, right: 20, bottom: 88, overflow: 'hidden' }}>
+        <Eyebrow style={{ color: PQ.muted }}>NEW LOOK</Eyebrow>
+        <div style={{ fontFamily: PQ.serif, fontSize: 26, marginTop: 10, lineHeight: '30px', borderBottom: '1px solid ' + PQ.ink, paddingBottom: 8 }}>Monsoon Friday</div>
+        {/* canvas */}
+        <div style={{ marginTop: 20, background: PQ.seamless, padding: 14, height: 360, position: 'relative' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gridTemplateRows: '1fr 1fr', gap: 8, height: '100%' }}>
+            <div style={{ position: 'relative', background: PQ.paper }}>
+              <Photo w="100%" h="100%" kind="three-quarter" ratio={null}/>
+              <div style={{ position: 'absolute', top: 4, right: 4, width: 18, height: 18, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11 }}>×</div>
+            </div>
+            <div style={{ position: 'relative', background: PQ.paper }}>
+              <Photo w="100%" h="100%" kind="full" ratio={null}/>
+              <div style={{ position: 'absolute', top: 4, right: 4, width: 18, height: 18, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11 }}>×</div>
+            </div>
+            <div style={{ position: 'relative', background: PQ.paper }}>
+              <Photo w="100%" h="100%" kind="shoe" ratio={null}/>
+              <div style={{ position: 'absolute', top: 4, right: 4, width: 18, height: 18, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11 }}>×</div>
+            </div>
+            <div style={{ border: '1px dashed ' + PQ.ink, display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: 8, color: PQ.muted, background: PQ.paper }}>
+              <div style={{ fontFamily: PQ.sans, fontSize: 22 }}>+</div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4 }}>ADD ITEM</div>
+            </div>
+          </div>
+        </div>
+        {/* item list */}
+        <div style={{ marginTop: 20 }}>
+          {[
+            ['OUR LEGACY','Box-cut shirt · M','₹18,500'],
+            ['LEMAIRE','Twisted trouser · 32','₹32,400'],
+            ['MARGIELA','German trainer · 9','₹17,500'],
+          ].map(([d,t,p], i) => (
+            <div key={i} style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '12px 0', display: 'flex', justifyContent: 'space-between' }}>
+              <div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.2 }}>{d}</div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 12, marginTop: 2 }}>{t}</div>
+              </div>
+              <div style={{ fontFamily: PQ.sans, fontSize: 12, letterSpacing: 0.4 }}>{p}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <StickyBar>
+        <div style={{ display: 'flex', height: 56 }}>
+          <div style={{ flex: 1, background: PQ.paper, color: PQ.ink, border: '1px solid ' + PQ.ink, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
+            <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.4, color: PQ.muted }}>TOTAL</div>
+            <div style={{ fontFamily: PQ.sans, fontSize: 13, fontWeight: 500 }}>₹68,400</div>
+          </div>
+          <div style={{ flex: 1, background: PQ.ink, color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, letterSpacing: 1.6 }}>ADD ALL TO BAG</div>
+        </div>
+      </StickyBar>
+    </div>
+  );
+}
+
+// H3 LOOK DETAIL full-screen
+function H3_LookDetail() {
+  return (
+    <div style={{ position: 'absolute', inset: 0, background: PQ.paper }}>
+      <TopNav left="BACK" right="SHARE"/>
+      <div style={{ position: 'absolute', top: 98, bottom: 88, left: 0, right: 0, overflow: 'hidden' }}>
+        <div style={{ height: 460, position: 'relative', background: PQ.seamless }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gridTemplateRows: '1fr 1fr', gap: 4, padding: 20, height: '100%' }}>
+            {['three-quarter','full','shoe','flat'].map((k,i) => (
+              <div key={i} style={{ background: PQ.paper, position: 'relative' }}><Photo w="100%" h="100%" kind={k} ratio={null}/></div>
+            ))}
+          </div>
+        </div>
+        <div style={{ padding: '24px 20px 0' }}>
+          <Eyebrow style={{ color: PQ.muted }}>LOOK · 4 ITEMS</Eyebrow>
+          <div style={{ fontFamily: PQ.serif, fontSize: 32, marginTop: 12, lineHeight: '34px' }}>Monsoon Friday.</div>
+          <div style={{ fontFamily: PQ.sans, fontSize: 12, color: PQ.muted, marginTop: 8, lineHeight: 1.6 }}>
+            A relaxed shirt-and-trouser combination for the season. All in cotton, all true to size.
+          </div>
+          <div style={{ marginTop: 24 }}>
+            {[
+              ['OUR LEGACY','Box-cut shirt · M','₹18,500','three-quarter'],
+              ['LEMAIRE','Twisted trouser · 32','₹32,400','full'],
+              ['MARGIELA','German trainer · 9','₹17,500','shoe'],
+            ].map(([d,t,p,k], i) => (
+              <div key={i} style={{ borderBottom: '1px solid ' + PQ.hairline, padding: '16px 0', display: 'flex', gap: 14 }}>
+                <div style={{ width: 56 }}><Photo w="100%" ratio="3/4" kind={k}/></div>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 9, letterSpacing: 1.2 }}>{d}</div>
+                  <div style={{ fontFamily: PQ.sans, fontSize: 12, marginTop: 4 }}>{t}</div>
+                </div>
+                <div style={{ fontFamily: PQ.sans, fontSize: 12, letterSpacing: 0.4 }}>{p}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+      <StickyPrimary>ADD ALL · ₹68,400</StickyPrimary>
+    </div>
+  );
+}
+
+Object.assign(window, { H1_LooksHome, H2_LookEditor, H3_LookDetail });
+
+</script>
+
+<script type="text/babel" data-presets="env,react">
+const { DesignCanvas, DCSection, DCArtboard } = window;
+
+// Spec strip — small caption shown under each frame label
+function Spec({ pads = "20pt", type, color, motion }) {
+  return (
+    <div style={{ fontFamily: 'ui-monospace, SF Mono, Menlo, monospace', fontSize: 9, lineHeight: 1.55, color: 'rgba(40,30,20,0.62)', maxWidth: 360 }}>
+      <div>pad {pads}</div>
+      {type && <div>type · {type}</div>}
+      {color && <div>color · {color}</div>}
+      {motion && <div>motion · {motion}</div>}
+    </div>
+  );
+}
+
+// Factory — must return a DCArtboard element directly so DCSection's
+// child-walk sees `child.type === DCArtboard`. (Wrapping in a custom
+// component breaks slot registration.)
+function frame(id, label, spec, content) {
+  return (
+    <DCArtboard key={id} id={id} label={label} width={393} height={1000}>
+      <div style={{ width: 393, height: 852, position: 'relative' }}>
+        <window.PiqloFrame>{content}</window.PiqloFrame>
+      </div>
+      <div style={{ padding: '12px 4px 0' }}>
+        <Spec {...spec}/>
+      </div>
+    </DCArtboard>
+  );
+}
+
+function App() {
+  const [tweaks, setTweaks] = React.useState({
+    showSpec: true,
+  });
+  return (
+    <DesignCanvas>
+      {/* ── A · AUTH + ONBOARDING ───────────────────────────── */}
+      <DCSection id="auth" title="01 · Auth + Onboarding" subtitle="Splash, welcome, sign-in, sign-up, OTP, Style DNA, Size Finder, City, Notifications, Drop calendar">
+        {frame("a1", "A1 · Splash", { type:'serif logo 32', color:'#0A0A0A on #FFF', motion:'fade-in logo 320ms · subtle 1.02 scale' }, <window.A1_Splash/>)}
+        {frame("a2", "A2 · Welcome", { type:'displayL serif 44/48', color:'photo bottom 60%', motion:'photo parallax 0.4 on scroll' }, <window.A2_Welcome/>)}
+        {frame("a3", "A3 · Phone entry", { type:'eyebrow 11/14 caps · field 14/20', color:'hairline rules · ink CTA', motion:'field underline grows on focus' }, <window.A3_Phone/>)}
+        {frame("a4", "A4 · OTP", { type:'displayS 22/26 · OTP 28 mono', color:'underline rule active', motion:'autofocus next on input' }, <window.A4_OTP/>)}
+        {frame("a5", "A5 · Onboard hero (01/06)", { type:'displayM 28/32 sentence', color:'#0A0A0A · #FAFAF8 fields', motion:'stepper progress 220ms' }, <window.A5_OnboardHero/>)}
+        {frame("a6a", "A6a · Style DNA — 01/06", { type:'serif 26 · stepper 11 caps', color:'photo seamless', motion:'A/B card swipe · 320ms ease-out' }, <window.A6a_StyleDNA1/>)}
+        {frame("a6b", "A6b · Style DNA — 04/06", { type:'serif 26 · stepper 11 caps', color:'photo seamless', motion:'A/B card swipe · 320ms ease-out' }, <window.A6b_StyleDNA2/>)}
+        {frame("a6c", "A6c · Style DNA result", { type:'serif 32 result · radar caps 9', color:'pentagon hairline · ink fill', motion:'result fade-up 480ms' }, <window.A6c_StyleDNAFinal/>)}
+        {frame("a7", "A7 · Body type (Size Finder)", { type:'segmented 11 caps · cap labels 10', color:'figure block #2A2826 on #EFEAE3', motion:'selection ring fade 160ms' }, <window.A7_BodyType/>)}
+        {frame("a8", "A8 · Sizes", { type:'eyebrow 10 caps · grid 12', color:'ink fill on selected', motion:'selection slide 220ms' }, <window.A8_Sizes/>)}
+        {frame("a9", "A9 · Notifications", { type:'eyebrow 11/14 · body 13/20', color:'#0A0A0A toggles', motion:'toggle slide 220ms' }, <window.A9_Notifications/>)}
+        {frame("a10", "A10 · Onboarding complete", { type:'serif 32 · body 13', color:'paper · ink CTA', motion:'check stroke 480ms · cta fade 240ms' }, <window.A10_Complete/>)}
+      </DCSection>
+
+      {/* ── B · HOME ────────────────────────────────────────── */}
+      <DCSection id="home" title="02 · Home" subtitle="Indexed editorial sections / brand rail / drop tile · 3 layout variants">
+        {frame("b1", "B1 · Home — Indexed editorial", { type:'eyebrow 11 +1.4 caps · serif 36 sentence', color:'paper white + peach drop tile', motion:'rails snap 60% · drop count 1s tick' }, <window.B1_HomeDefault/>)}
+        {frame("b2", "B2 · Home — Peach offer", { type:'displayM serif 30 · grid 2-col asym', color:'#FFE7DC offer · paper bg', motion:'offer banner sticky 200ms' }, <window.B2_HomeOffer/>)}
+        {frame("b3", "B3 · Drop calendar", { type:'mono countdown 11 · serif 28', color:'peach pinned tile · ink countdown', motion:'countdown ticker 1s · LIVE blink' }, <window.B3_DropCalendar/>)}
+        {frame("b4", "B4 · Drop detail", { type:'serif hero 56 · meta caps 10', color:'paper · countdown ink', motion:'release reveals product grid' }, <window.B4_DropDetail/>)}
+        {frame("b5", "B5 · Editorial collection", { type:'serif display 40/44', color:'full-bleed image', motion:'hero scroll-fade meta in' }, <window.B5_Editorial/>)}
+        {frame("b6", "B6 · Brand detail", { type:'caps brand 10/13 +1.6 · serif 32', color:'circle hero · brand body', motion:'brand intro fade-up 320ms' }, <window.B6_Brand/>)}
+      </DCSection>
+
+      {/* ── C · SHOP + PDP ──────────────────────────────────── */}
+      <DCSection id="shop" title="03 · Shop & PDP" subtitle="Category root, PLP variants, PDP variants, size guide, gallery, reviews">
+        {frame("c1", "C1 · Shop root", { type:'caps row 14/40 +1.4', color:'hairline list · sale red row', motion:'row tap → category PLP' }, <window.C1_ShopRoot/>)}
+        {frame("c2", "C2 · PLP — default 2-col", { type:'designer caps 9 · title 11 sentence · price 12/500', color:'seamless tile bg', motion:'sticky 50/50 SORT · FILTER' }, <window.C2_PLP/>)}
+        {frame("c3", "C3 · PLP — applied filter", { type:'pill caps 10 +1.4 · count 11', color:'pill ink · paper', motion:'pill × removes filter · grid relayout 240ms' }, <window.C3_PLPFiltered/>)}
+        {frame("c4", "C4 · PLP — empty state", { type:'serif 28 · body 13', color:'paper · muted body', motion:'fade in suggestions after 200ms' }, <window.C4_PLPEmpty/>)}
+        {frame("c5", "C5 · PDP — default", { type:'eyebrow 9/12 +1.4 · title 17 sentence · price 18/500', color:'seamless hero · hairline accordions', motion:'hero parallax 0.4 · accordion 200ms' }, <window.C5_PDP/>)}
+        {frame("c6", "C6 · PDP — sale + FitHint", { type:'sale 18/500 red · strike 14 muted · hint 11/15', color:'#D62828 sale · #FFE7DC FitHint strip · ink rule', motion:'FitHint slides in 280ms after image load' }, <window.C6_PDPSale/>)}
+        {frame("c7", "C7 · Size Guide sheet", { type:'mono table 13/22', color:'peach row = recommended', motion:'sheet slide-up 320ms ease-out' }, <window.C7_SizeGuide/>)}
+        {frame("c8", "C8 · Gallery viewer", { type:'caps 11 +1.4 · counter 11 muted', color:'#0A0A0A bg · #FFF type', motion:'pinch zoom 1–3× · swipe horizontal' }, <window.C8_Gallery/>)}
+        {frame("c9", "C9 · Reviews list", { type:'serif 28 · body 13/20', color:'paper · ink rules', motion:'segmented fade 160ms' }, <window.C9_Reviews/>)}
+      </DCSection>
+
+      {/* ── D · SEARCH ──────────────────────────────────────── */}
+      <DCSection id="search" title="04 · Search" subtitle="Empty + recent/trending, results, no-results">
+        {frame("d1", "D1 · Search empty", { type:'eyebrow 11/14 +1.4 · chip 10/12 caps', color:'paper · hairline rules', motion:'chip rail h-scroll · 60% snap' }, <window.D1_SearchEmpty/>)}
+        {frame("d2", "D2 · Results", { type:'meta 11 caps · grid 3-col tight', color:'seamless tiles', motion:'grid 240ms stagger 30ms' }, <window.D2_SearchResults/>)}
+        {frame("d3", "D3 · No results", { type:'serif 28 · body 13', color:'paper · muted body', motion:'cross-fade to suggestions 200ms' }, <window.D3_SearchNoResults/>)}
+      </DCSection>
+
+      {/* ── E · WISHLIST ────────────────────────────────────── */}
+      <DCSection id="wishlist" title="05 · Wishlist" subtitle="Grid · Empty · Filter sheet">
+        {frame("e1", "E1 · Wishlist grid", { type:'designer 9 caps · title 11 sentence', color:'seamless tile · sale red strike', motion:'heart untap → tile fade out 200ms' }, <window.E1_Wishlist/>)}
+        {frame("e2", "E2 · Wishlist empty", { type:'serif 32/36 · body 13', color:'paper · ink CTA', motion:'no animation · static' }, <window.E2_WishlistEmpty/>)}
+        {frame("e3", "E3 · Filter sheet", { type:'eyebrow 11 caps · row 13', color:'sheet 70% · ink CTA', motion:'sheet 320ms · backdrop fade 200ms' }, <window.E3_WishlistFilters/>)}
+      </DCSection>
+
+      {/* ── F · BAG + CHECKOUT ──────────────────────────────── */}
+      <DCSection id="bag" title="06 · Bag & Checkout" subtitle="Bag · Empty · Single-page checkout · Address picker · Edit · Payment · Razorpay · Order complete">
+        {frame("f1", "F1 · Bag", { type:'progress label 11 · price 13/400 · total 18/500', color:'#1A8A4F progress · peach FitHint scope', motion:'progress fill 480ms ease-out on add' }, <window.F1_Bag/>)}
+        {frame("f2", "F2 · Empty bag", { type:'serif 32/36 · body 13', color:'paper · 50/50 outline+ink', motion:'static' }, <window.F2_BagEmpty/>)}
+        {frame("f3", "F3 · Checkout (single page)", { type:'eyebrow 11 +1.4 · row 13 sentence', color:'hairline sections · ink sticky CTA', motion:'section status pill swap 160ms' }, <window.F3_Checkout/>)}
+        {frame("f4", "F4 · Address picker", { type:'tag caps 9 +1.6 · body 13', color:'ink card border = selected', motion:'sheet 320ms · radio scale 0.9→1' }, <window.F4_AddressPicker/>)}
+        {frame("f5", "F5 · Address edit", { type:'field label 9 caps · input 14', color:'underline rule on focus', motion:'underline grow 200ms · save 80ms tap' }, <window.F5_AddressEdit/>)}
+        {frame("f6", "F6 · Payment sheet", { type:'method 12 caps · sub 11 muted', color:'ink check · hairline rows', motion:'sheet 320ms · check 120ms' }, <window.F6_PaymentSheet/>)}
+        {frame("f7", "F7 · Razorpay handoff", { type:'serif 24 · body 12 muted · mono order 11', color:'ink spinner · paper bg', motion:'spinner 1s linear infinite' }, <window.F7_PaymentLoading/>)}
+        {frame("f8", "F8 · Order complete", { type:'caps GREEN 13 +2 · serif 32', color:'#1A8A4F outline check 80pt', motion:'check stroke-draw 480ms ease-out · no confetti' }, <window.F8_OrderComplete/>)}
+      </DCSection>
+
+      {/* ── G · ACCOUNT ─────────────────────────────────────── */}
+      <DCSection id="account" title="07 · Account" subtitle="Profile, orders, addresses, payment, Atelier tier, size profile, Style DNA, settings, support">
+        {frame("g1", "G1 · Profile", { type:'serif 28 · row 12 +1.4 caps', color:'tier pill SILVER · ink progress', motion:'tier progress fill on mount 600ms' }, <window.G1_Account/>)}
+        {frame("g2", "G2 · Orders", { type:'eyebrow 11 caps · status 9 +1.4', color:'green DELIVERED · ink other', motion:'list slide 200ms · stagger 40ms' }, <window.G2_Orders/>)}
+        {frame("g3", "G3 · Order detail", { type:'tracker stage 10 +1.2 · serif 26', color:'ink active · rule pending', motion:'tracker line draw 600ms on mount' }, <window.G3_OrderDetail/>)}
+        {frame("g4", "G4 · Addresses", { type:'tag 9 +1.6 caps · body 13', color:'ink DEFAULT badge', motion:'static · edit underline' }, <window.G4_Addresses/>)}
+        {frame("g5", "G5 · Payment methods", { type:'method 9 +1.6 · v 13', color:'hairline rows', motion:'static' }, <window.G5_PaymentMethods/>)}
+        {frame("g6", "G6 · Atelier tier", { type:'caps 11 +2 · perk 12', color:'ATELIER tile inverted ink', motion:'tier card lift on tap 200ms' }, <window.G6_AtelierTier/>)}
+        {frame("g7", "G7 · Size profile", { type:'segmented 11 +1.4 · grid 12', color:'ink active fill', motion:'selection slide 220ms' }, <window.G7_SizeProfile/>)}
+        {frame("g8", "G8 · Style DNA", { type:'serif 30 · radar caps 9 +1.2', color:'pentagon hairline · ink fill 0.85', motion:'radar polygon scale-in 480ms' }, <window.G8_StyleDNAEdit/>)}
+        {frame("g9", "G9 · Settings", { type:'caps row 12 +1.4 · v 11 muted', color:'hairline rows', motion:'static' }, <window.G9_Settings/>)}
+        {frame("g10", "G10 · Support", { type:'serif 30 · faq 13', color:'ink CHAT card · rule EMAIL', motion:'faq accordion 200ms' }, <window.G10_Support/>)}
+      </DCSection>
+
+      {/* ── H · LOOK BUILDER ───────────────────────────────── */}
+      <DCSection id="looks" title="08 · Look Builder" subtitle="Looks home · editor · detail">
+        {frame("h1", "H1 · Looks home", { type:'serif 32 · meta 11 muted', color:'seamless tiled grid', motion:'tile tap → detail · 240ms cross-fade' }, <window.H1_LooksHome/>)}
+        {frame("h2", "H2 · Editor", { type:'serif 26 inline-edit · meta 9 caps', color:'seamless canvas · ink × delete', motion:'drag-rearrange 240ms · slot snap' }, <window.H2_LookEditor/>)}
+        {frame("h3", "H3 · Look detail", { type:'serif 32 · body 12 muted', color:'4-up grid on seamless', motion:'sticky CTA total ticker 200ms' }, <window.H3_LookDetail/>)}
+      </DCSection>
+    </DesignCanvas>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+
+</body>
+</html>
