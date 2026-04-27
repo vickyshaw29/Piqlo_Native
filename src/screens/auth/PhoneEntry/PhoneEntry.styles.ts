@@ -1,52 +1,79 @@
 import { StyleSheet } from 'react-native';
 
-export const phoneSheet = StyleSheet.create({
-  flex: { flex: 1 },
-  topNav: {
-    height: 48,
-    paddingHorizontal: 20,
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  body: {
-    flex: 1,
-    paddingHorizontal: 20,
-    paddingTop: 24,
-  },
-  eyebrow: {
-    marginBottom: 12,
-  },
-  title: {
-    marginBottom: 8,
-  },
-  subtitle: {
-    marginTop: 4,
-  },
-  fieldRow: {
-    marginTop: 32,
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingBottom: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  prefix: {
-    marginRight: 12,
-  },
-  input: {
-    flex: 1,
-    fontSize: 20,
-    fontWeight: '400',
-    paddingVertical: 0,
-    paddingHorizontal: 0,
-  },
-  legal: {
-    marginTop: 24,
-  },
-  bottomBlock: {
-    paddingHorizontal: 20,
-    paddingTop: 12,
-  },
-  errorRow: {
-    marginTop: 12,
-  },
-});
+import type { Theme } from '@/theme';
+
+export const buildPhoneEntryStyles = (
+  theme: Theme,
+  insetTop: number,
+  insetBottom: number,
+) =>
+  StyleSheet.create({
+    root: { flex: 1, backgroundColor: theme.colors.canvas },
+    content: {
+      flex: 1,
+      paddingTop: insetTop + theme.spacing['3'],
+      paddingHorizontal: theme.layout.screenPaddingH,
+      paddingBottom: theme.layout.bottomCTAHeight,
+    },
+    topNav: {
+      height: theme.layout.topNavHeight,
+      flexDirection: 'row',
+      alignItems: 'center',
+    },
+    eyebrow: {
+      marginTop: theme.spacing['8'],
+    },
+    title: {
+      marginTop: theme.spacing['2'],
+    },
+    subtitle: {
+      marginTop: theme.spacing['3'],
+    },
+    fieldRow: {
+      marginTop: theme.spacing['10'],
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingBottom: theme.spacing['3'],
+      borderBottomWidth: StyleSheet.hairlineWidth,
+    },
+    fieldRowFocused: {
+      borderBottomColor: theme.colors.lineStrong,
+    },
+    fieldRowBlurred: {
+      borderBottomColor: theme.colors.line,
+    },
+    prefix: {
+      marginRight: theme.spacing['3'],
+    },
+    input: {
+      flex: 1,
+      ...theme.type.headingM,
+      color: theme.colors.ink,
+      paddingVertical: 0,
+      paddingHorizontal: 0,
+    },
+    errorRow: {
+      marginTop: theme.spacing['3'],
+    },
+    legal: {
+      marginTop: theme.spacing['5'],
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+    },
+    legalLink: {
+      textDecorationLine: 'underline',
+    },
+    ctaBlock: {
+      position: 'absolute',
+      bottom: 0,
+      left: 0,
+      right: 0,
+      paddingHorizontal: theme.layout.screenPaddingH,
+      paddingTop: theme.spacing['5'],
+      paddingBottom: insetBottom + theme.spacing['5'],
+      backgroundColor: theme.colors.canvas,
+    },
+    ctaButton: {
+      height: theme.spacing['14'],
+    },
+  });
