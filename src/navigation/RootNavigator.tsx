@@ -26,11 +26,15 @@ export const RootNavigator = () => {
         screenOptions={{ headerShown: false, animation: 'fade' }}
       >
         {!isAuthenticated ? (
-          <Stack.Screen name="Auth" component={AuthStack} />
+          <Stack.Group>
+            <Stack.Screen name="Auth" component={AuthStack} />
+          </Stack.Group>
         ) : !isOnboarded ? (
-          <Stack.Screen name="Onboarding" component={OnboardingStack} />
+          <Stack.Group>
+            <Stack.Screen name="Onboarding" component={OnboardingStack} />
+          </Stack.Group>
         ) : (
-          <>
+          <Stack.Group>
             <Stack.Screen name="Main" component={MainTabs} />
             <Stack.Screen
               name="BagFlow"
@@ -40,7 +44,7 @@ export const RootNavigator = () => {
                 animation: 'slide_from_bottom',
               }}
             />
-          </>
+          </Stack.Group>
         )}
       </Stack.Navigator>
     </NavigationContainer>

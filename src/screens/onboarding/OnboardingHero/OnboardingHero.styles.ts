@@ -1,20 +1,64 @@
 import { StyleSheet } from 'react-native';
 
-export const onboardingHeroSheet = StyleSheet.create({
-  flex: { flex: 1 },
-  body: {
-    flex: 1,
-    paddingHorizontal: 20,
-    paddingTop: 32,
-  },
-  title: {
-    marginBottom: 16,
-  },
-  subtitle: {
-    maxWidth: 320,
-  },
-  bottomBlock: {
-    paddingHorizontal: 20,
-    paddingTop: 12,
-  },
-});
+import type { Theme } from '@/theme';
+
+export const buildOnboardHeroStyles = (
+  theme: Theme,
+  insetTop: number,
+  insetBottom: number,
+  lineFilledWidth: number,
+  lineUnfilledWidth: number,
+) =>
+  StyleSheet.create({
+    root: { flex: 1, backgroundColor: theme.colors.canvas },
+    progressWrap: {
+      paddingTop: insetTop + theme.spacing['3'],
+      paddingHorizontal: theme.layout.screenPaddingH,
+      paddingBottom: theme.spacing['4'],
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: theme.colors.line,
+    },
+    progressTopRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      marginBottom: theme.spacing['3'],
+    },
+    progressLineRow: {
+      flexDirection: 'row',
+      height: 1,
+    },
+    progressLineFilled: {
+      width: lineFilledWidth,
+      height: 1,
+      backgroundColor: theme.colors.ink,
+    },
+    progressLineUnfilled: {
+      width: lineUnfilledWidth,
+      height: 1,
+      backgroundColor: theme.colors.line,
+    },
+    content: {
+      flex: 1,
+      paddingTop: theme.spacing['10'],
+      paddingHorizontal: theme.layout.screenPaddingH,
+      paddingBottom: theme.spacing['6'],
+    },
+    headline: {},
+    subtitle: {
+      marginTop: theme.spacing['4'],
+    },
+    ctaBlock: {
+      position: 'absolute',
+      bottom: 0,
+      left: 0,
+      right: 0,
+      paddingHorizontal: theme.layout.screenPaddingH,
+      paddingTop: theme.spacing['5'],
+      paddingBottom: insetBottom + theme.spacing['5'],
+      backgroundColor: theme.colors.canvas,
+    },
+    ctaButton: {
+      height: theme.spacing['14'],
+    },
+  });

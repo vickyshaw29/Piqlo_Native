@@ -1,195 +1,238 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  KeyboardAvoidingView,
-  Platform,
   StatusBar,
   TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CommonActions } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 
 import { Pressable, Text } from '@/components/atoms';
 import { Button } from '@/components/molecules';
+import { useAuthStore } from '@/store';
 import { useTheme } from '@/theme';
 import type { AuthStackParamList } from '@/types/navigation';
 
-import { otpSheet } from './OTPVerify.styles';
+import { buildOTPStyles } from './OTPVerify.styles';
 
 type Props = NativeStackScreenProps<AuthStackParamList, 'OTPVerify'>;
 
 const OTP_LENGTH = 6;
 const RESEND_SECONDS = 30;
 
-const formatTimer = (s: number): string => `0:${s.toString().padStart(2, '0')}`;
+const stripDigits = (s: string): string => s.replace(/\D/g, '');
+
+const formatTimer = (s: number): string =>
+  `0:${s.toString().padStart(2, '0')}`;
+
+const formatPhone = (raw: string): string => {
+  const digits = stripDigits(raw);
+  const local = digits.startsWith('91') && digits.length > 10
+    ? digits.slice(-10)
+    : digits;
+  if (local.length !== 10) return raw;
+  return `+91 ${local.slice(0, 5)} ${local.slice(5)}`;
+};
+
+const DIGIT_TEXT_OVERRIDE = { fontSize: 28, lineHeight: 32 };
 
 export const OTPVerify = ({ route, navigation }: Props) => {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const [code, setCode] = useState<string[]>(Array(OTP_LENGTH).fill(''));
+  const { width: screenWidth } = useWindowDimensions();
+  const signIn = useAuthStore((s) => s.signIn);
+  const styles = useMemo(
+    () => buildOTPStyles(theme, insets.top, insets.bottom),
+    [theme, insets.top, insets.bottom],
+  );
+
+  const [otp, setOtp] = useState('');
   const [seconds, setSeconds] = useState(RESEND_SECONDS);
-  const inputRefs = useRef<Array<TextInput | null>>([]);
-  const valid = code.every((c) => c.length === 1);
+  const inputRef = useRef<TextInput | null>(null);
+
+  const digits = otp.split('');
+  const enteredCount = digits.length;
+  const valid = enteredCount === OTP_LENGTH;
+  const formattedPhone = useMemo(
+    () => formatPhone(route.params.phone),
+    [route.params.phone],
+  );
+
+  const completeAuth = () => {
+    signIn({
+      id: `user-${stripDigits(route.params.phone)}`,
+      name: 'Piqlo Member',
+      phone: route.params.phone,
+      tier: 'silver',
+      joinedAt: Date.now(),
+    });
+  };
+
+  const slotGap = theme.spacing['3'];
+  const slotWidth = useMemo(() => {
+    const available =
+      screenWidth - theme.layout.screenPaddingH * 2 - slotGap * (OTP_LENGTH - 1);
+    return Math.floor(available / OTP_LENGTH);
+  }, [screenWidth, theme.layout.screenPaddingH, slotGap]);
+
+  const slotsRowStyle = useMemo(
+    () => [styles.slotsRow, { gap: slotGap }],
+    [styles.slotsRow, slotGap],
+  );
 
   useEffect(() => {
-    if (seconds <= 0) {
-      return;
-    }
-    const t = setTimeout(() => setSeconds((s) => s - 1), 1000);
-    return () => clearTimeout(t);
+    if (seconds <= 0) return undefined;
+    const id = setInterval(() => {
+      setSeconds((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(id);
   }, [seconds]);
 
   useEffect(() => {
     if (!valid) return undefined;
     const t = setTimeout(() => {
-      navigation.dispatch(
-        CommonActions.reset({
-          index: 0,
-          routes: [{ name: 'Onboarding' as never }],
-        }),
-      );
+      completeAuth();
     }, 280);
     return () => clearTimeout(t);
-  }, [valid, navigation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [valid]);
 
-  const handleChange = (index: number, value: string) => {
-    const digit = value.replace(/\D/g, '').slice(-1);
-    const next = [...code];
-    next[index] = digit;
-    setCode(next);
-    if (digit && index < OTP_LENGTH - 1) {
-      inputRefs.current[index + 1]?.focus();
-    }
+  const onChange = (raw: string) => {
+    setOtp(stripDigits(raw).slice(0, OTP_LENGTH));
   };
 
-  const handleKeyDown = (index: number, key: string) => {
-    if (key === 'Backspace' && code[index] === '' && index > 0) {
-      inputRefs.current[index - 1]?.focus();
-    }
+  const focusInput = () => inputRef.current?.focus();
+
+  const onResend = () => {
+    setOtp('');
+    setSeconds(RESEND_SECONDS);
+    inputRef.current?.focus();
   };
 
   const onContinue = () => {
-    if (valid) {
-      navigation.dispatch(
-        CommonActions.reset({
-          index: 0,
-          routes: [{ name: 'Onboarding' as never }],
-        }),
-      );
-    }
+    if (!valid) return;
+    completeAuth();
   };
 
   return (
-    <KeyboardAvoidingView
-      style={[otpSheet.flex, { backgroundColor: theme.colors.canvas }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
+    <View style={styles.root}>
       <StatusBar barStyle="dark-content" backgroundColor={theme.colors.canvas} />
-      <View style={[otpSheet.flex, { paddingTop: insets.top }]}>
-        <View style={otpSheet.topNav}>
+      <View style={styles.content}>
+        <View style={styles.topNav}>
           <Pressable
             onPress={() => navigation.goBack()}
             hitSlop={theme.hitSlop}
             accessibilityRole="button"
             accessibilityLabel="Go back"
+            haptic="impactLight"
+            pressedScale={theme.motion.scale.press}
           >
-            <Text variant="eyebrowM" color="ink">
+            <Text variant="eyebrowS" color="ink">
               BACK
             </Text>
           </Pressable>
         </View>
-        <View style={otpSheet.body}>
-          <Text variant="eyebrowM" color="inkMuted" style={otpSheet.eyebrow}>
-            VERIFY
+        <Text variant="eyebrowM" color="inkMuted" style={styles.eyebrow}>
+          VERIFY
+        </Text>
+        <Text variant="editorialM" color="ink" style={styles.title}>
+          Enter the code.
+        </Text>
+        <View style={styles.metaRow}>
+          <Text variant="bodyM" color="inkMuted">
+            {`Sent to ${formattedPhone}`}
           </Text>
-          <Text variant="displayM" color="ink" style={otpSheet.title}>
-            Enter the code.
+          <Text variant="bodyM" color="inkFaint" style={styles.metaSep}>
+            ·
           </Text>
-          <View style={otpSheet.metaRow}>
-            <Text variant="bodyM" color="inkMuted">
-              {`Sent to ${route.params.phone}`}
+          <Pressable
+            onPress={() => navigation.goBack()}
+            hitSlop={theme.hitSlop}
+            accessibilityRole="link"
+            accessibilityLabel="Edit phone number"
+            haptic="impactLight"
+            pressedScale={theme.motion.scale.press}
+          >
+            <Text variant="bodyM" color="ink" underline>
+              Edit
             </Text>
-            <Text variant="bodyM" color="inkFaint" style={otpSheet.metaSep}>
-              ·
+          </Pressable>
+        </View>
+        <Pressable
+          onPress={focusInput}
+          accessibilityRole="button"
+          accessibilityLabel="Enter verification code"
+          haptic="impactLight"
+          pressedScale={theme.motion.scale.press}
+          style={styles.slotsWrap}
+        >
+          <View style={slotsRowStyle}>
+            {Array.from({ length: OTP_LENGTH }).map((_, i) => {
+              const filled = Boolean(digits[i]);
+              const active = i === enteredCount && enteredCount < OTP_LENGTH;
+              const slotStyle = [
+                styles.slot,
+                { width: slotWidth },
+                filled ? styles.slotFilled : null,
+                active ? styles.slotActive : null,
+              ];
+              return (
+                <View key={i} style={slotStyle}>
+                  {filled ? (
+                    <Text variant="mono" color="ink" style={DIGIT_TEXT_OVERRIDE}>
+                      {digits[i]}
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+          <TextInput
+            ref={inputRef}
+            value={otp}
+            onChangeText={onChange}
+            keyboardType="number-pad"
+            maxLength={OTP_LENGTH}
+            autoFocus
+            caretHidden
+            cursorColor={theme.colors.ink}
+            selectionColor={theme.colors.ink}
+            style={styles.hiddenInput}
+            accessibilityLabel="Six digit verification code"
+          />
+        </Pressable>
+        <View style={styles.resendRow}>
+          {seconds > 0 ? (
+            <Text variant="eyebrowS" color="inkFaint">
+              {`RESEND IN ${formatTimer(seconds)}`}
             </Text>
+          ) : (
             <Pressable
-              onPress={() => navigation.goBack()}
-              hitSlop={theme.hitSlop}
+              onPress={onResend}
+              hitSlop={theme.hitSlopRow}
               accessibilityRole="button"
-              accessibilityLabel="Edit phone number"
+              accessibilityLabel="Resend code"
+              haptic="impactLight"
+              pressedScale={theme.motion.scale.press}
             >
-              <Text variant="bodyM" color="ink" underline>
-                Edit
+              <Text variant="eyebrowS" color="ink">
+                RESEND
               </Text>
             </Pressable>
-          </View>
-          <View style={otpSheet.digitsRow}>
-            {code.map((digit, idx) => (
-              <View
-                key={idx}
-                style={[
-                  otpSheet.digitBox,
-                  {
-                    borderBottomColor: digit
-                      ? theme.colors.lineStrong
-                      : theme.colors.line,
-                  },
-                ]}
-              >
-                <TextInput
-                  ref={(r) => {
-                    inputRefs.current[idx] = r;
-                  }}
-                  value={digit}
-                  onChangeText={(v) => handleChange(idx, v)}
-                  onKeyPress={({ nativeEvent }) =>
-                    handleKeyDown(idx, nativeEvent.key)
-                  }
-                  keyboardType="number-pad"
-                  maxLength={1}
-                  autoFocus={idx === 0}
-                  cursorColor={theme.colors.ink}
-                  selectionColor={theme.colors.ink}
-                  style={[otpSheet.digitInput, { color: theme.colors.ink }]}
-                />
-              </View>
-            ))}
-          </View>
-          <View style={otpSheet.resendRow}>
-            {seconds > 0 ? (
-              <Text variant="eyebrowS" color="inkFaint">
-                {`RESEND IN ${formatTimer(seconds)}`}
-              </Text>
-            ) : (
-              <Pressable
-                onPress={() => setSeconds(RESEND_SECONDS)}
-                accessibilityRole="button"
-                accessibilityLabel="Resend code"
-                haptic="selection"
-              >
-                <Text variant="eyebrowS" color="ink" underline>
-                  RESEND CODE
-                </Text>
-              </Pressable>
-            )}
-          </View>
-        </View>
-        <View
-          style={[
-            otpSheet.bottomBlock,
-            { paddingBottom: insets.bottom + 12 },
-          ]}
-        >
-          <Button
-            label="Continue"
-            variant="primary"
-            size="md"
-            disabled={!valid}
-            onPress={onContinue}
-          />
+          )}
         </View>
       </View>
-    </KeyboardAvoidingView>
+      <View style={styles.ctaBlock}>
+        <Button
+          label="CONTINUE"
+          variant="primary"
+          size="md"
+          style={styles.ctaButton}
+          disabled={enteredCount < OTP_LENGTH}
+          onPress={onContinue}
+        />
+      </View>
+    </View>
   );
 };

@@ -85,9 +85,14 @@ export const PhoneEntry = ({ navigation }: Props) => {
           We'll send you a one-time code.
         </Text>
         <View style={fieldRowStyle}>
-          <Text variant="headingM" color="ink" style={styles.prefix}>
-            +91
-          </Text>
+          <TextInput
+            value="+91"
+            editable={false}
+            focusable={false}
+            pointerEvents="none"
+            style={styles.prefix}
+            accessibilityLabel="India country code +91"
+          />
           <TextInput
             value={formatPhone(digits)}
             onChangeText={(t) => setPhone(stripDigits(t).slice(0, REQUIRED_DIGITS))}
