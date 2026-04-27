@@ -78,3 +78,7 @@ yarn-error.log
 .env
 .env.*
 !.env.example
+
+# Claude / AI tool configs
+.claude
+.claude/
